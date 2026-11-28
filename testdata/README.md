@@ -3,9 +3,9 @@
 Copied, never edited here. Update them where they are made and copy them again.
 
 - `sdk-contract.json` is copied byte for byte from Argus
-  `apps/api/sdk-contract.json` at commit `b9f706771`, branch
-  `fix/linkage-wire-behind-edge` (agentrail-co/argus#762; SHA-256
-  `49fa11fd358a233f138adb73273fccf86997eda3bd037c8b877671c62d1f4cc4`). It includes `cliHeader` (the `x-agentrail-cli` header a customer's
+  `apps/api/sdk-contract.json` at commit `4a6319440`, branch
+  `feat/expand-harness-detection` (agentrail-co/argus#1025; SHA-256
+  `dbb86cd937b3884e6db1743a1f608b4829a2347f3e591cfee971314f4ecd11ab`). It includes `cliHeader` (the `x-agentrail-cli` header a customer's
   CLI sends, how it is read, and its vectors), `otlp.cliAttributes` and
   `otlp.cliSpans`, which the middleware sends, and the event's `cli`; and
   `otlp.mcpAttributes`, `otlp.mcpSpans` (a tool whose handler raised is a
@@ -13,7 +13,9 @@ Copied, never edited here. Update them where they are made and copy them again.
   a step says of the HTTP request that carried its message),
   `otlp.mcpRequestFacts` (two recorded requests, Claude Code 2.1.318 and Codex
   0.166.0, and the attributes an SDK sends for each), `otlp.headerNames` (with
-  `cdn-loop`, `true-client-ip`, the `render-proxy-ttl`, `rndr-id` and
+  `cdn-loop`, `true-client-ip`, the `x-amz-cf-*` and `cloudfront-*` names
+  CloudFront adds, Fastly's `fastly-*`, Akamai's `akamai-*` and `x-akamai-*`,
+  the `render-proxy-ttl`, `rndr-id` and
   `x-request-start` Render's proxy adds and the `x-agentrail-trace-handoff` an
   Agentrail edge adds among the names no caller writes; this SDK sends every
   name and the collector leaves those out), the client
