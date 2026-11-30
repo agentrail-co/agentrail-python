@@ -21,6 +21,7 @@ from ._runtime import Attributes
 CLI_HEADER = "x-agentrail-cli"  # also in ``_handoff.AGENTRAIL_HEADERS``
 
 _TEXT = re.compile(r"[\x20-\x7e]{1,64}")
+_MACHINE_ID = re.compile(r"[0-9a-f]{64}")
 _COMMAND = re.compile(r"[\x20-\x7e]{1,128}")
 _RUN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _SESSION = re.compile(r"[0-9a-f]{32}")
@@ -47,6 +48,8 @@ class CliHeader:
     agent_version: str | None = None
     evidence: tuple[str, ...] | None = None
     command: str | None = None
+    started_by: str | None = None
+    machine_id: str | None = None
 
 
 class _Unread(Exception):
@@ -108,7 +111,7 @@ def _evidence(members: Mapping[str, object]) -> tuple[str, ...] | None:
     return tuple(names)
 
 
-def read_cli_header(value: str | None) -> CliHeader | None:
+def read_cli_header(value: str | None, *, trust: bool = False) -> CliHeader | None:
     """What the header says, or None for none, or one that is not a CLI header of
     any version: not a Dictionary, a member missing, one outside the contract's
     rules, or one given twice, as two header lines a server joined are. Any ``v``
@@ -141,6 +144,10 @@ def read_cli_header(value: str | None) -> CliHeader | None:
             agent=_optional(fields, "agent", _AGENT),
             agent_version=_optional(fields, "agentv", _TEXT),
             evidence=_evidence(fields),
+            started_by=_token(fields, "started_by", ("agent", "ci", "terminal", "script"))
+            if trust and "started_by" in fields
+            else None,
+            machine_id=_optional(fields, "machine_id", _MACHINE_ID) if trust else None,
             command=_optional(fields, "cmd", _COMMAND),
         )
     except _Unread:

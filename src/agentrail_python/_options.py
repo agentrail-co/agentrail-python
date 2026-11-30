@@ -25,6 +25,8 @@ LOCATION_SOURCES: frozenset[str] = frozenset(("dbip", "cloudflare", "vercel", "s
 CaptureCode = Literal[
     "queue_full",
     "export_failed",
+    "trust_unavailable",
+    "trust_invalid_response",
     "deadline",
     "closed",
     "handoff_refused",
@@ -36,7 +38,7 @@ CaptureCode = Literal[
     "payload_redact_failed",
     "payload_budget",
 ]
-Signal = Literal["traces", "logs", "context"]
+Signal = Literal["traces", "logs", "context", "trust"]
 
 
 class ConfigurationError(ValueError):
@@ -231,17 +233,20 @@ class Resolved:
     include_fields: tuple[str, ...]
 
     def report(self, error: CaptureError) -> None:
-        from ._suppression import reporting
+        report_capture_error(self.input.on_error, error)
 
-        with reporting():
-            callback = self.input.on_error
-            if callback is None:
-                print(error, file=sys.stderr)
-                return
-            try:
-                callback(error)
-            except Exception as callback_error:  # noqa: BLE001 - an application callback may raise anything
-                print("Agentrail on_error callback failed:", repr(callback_error), error, file=sys.stderr)
+
+def report_capture_error(callback: Callable[[CaptureError], None] | None, error: CaptureError) -> None:
+    from ._suppression import reporting
+
+    with reporting():
+        if callback is None:
+            print(error, file=sys.stderr)
+            return
+        try:
+            callback(error)
+        except Exception as callback_error:  # noqa: BLE001 - an application callback may raise anything
+            print("Agentrail on_error callback failed:", repr(callback_error), error, file=sys.stderr)
 
 
 def origin_of(parts: SplitResult) -> str:
@@ -256,7 +261,7 @@ def origin_of(parts: SplitResult) -> str:
     return f"{scheme}://{host}"
 
 
-def _url(value: str) -> SplitResult | None:
+def http_endpoint(value: str) -> SplitResult | None:
     try:
         parts = urlsplit(value)
         _ = parts.port  # raises for an invalid port
@@ -272,7 +277,7 @@ def _url(value: str) -> SplitResult | None:
 
 
 def resolve(options: Options) -> Resolved:
-    endpoint = _url(options.collector.endpoint)
+    endpoint = http_endpoint(options.collector.endpoint)
     if endpoint is None:
         raise ConfigurationError("Use an absolute http(s) collector base URL without credentials, query or fragment.")
     secret = options.collector.secret
@@ -306,7 +311,7 @@ def resolve(options: Options) -> Resolved:
         )
     origins: set[str] = set()
     for raw in options.outbound_origins:
-        parts = _url(raw)
+        parts = http_endpoint(raw)
         if parts is None or parts.path != "" or origin_of(parts) != raw:
             raise ConfigurationError("outbound_origins must contain exact canonical http(s) origins.")
         origins.add(raw)
