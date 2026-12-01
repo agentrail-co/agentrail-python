@@ -14,7 +14,7 @@ from agentrail_python.mcp import mcp_trust_request
 from support import CONTRACT
 
 
-def test_checkpoint_validates_before_enforcing(monkeypatch):
+def test_checkpoint_validates_before_enforcing():
     rule = dict(ruleId="rule", ruleName="Block", mode="active", rung=3, recommendedAction="block")
     verdict = dict(
         checkpointId="checkpoint",
@@ -34,22 +34,21 @@ def test_checkpoint_validates_before_enforcing(monkeypatch):
         cluster=dict(primaryClusterId=None, linkedAccounts24h=0),
         engineVersion="test",
     )
-    post = Mock()
-    monkeypatch.setattr(requests, "post", post)
-    client = ar.create_trust_client("ajk_" + "example", endpoint="https://example.com/")
+    session = Mock(spec=requests.Session)
+    client = ar.create_trust_client("ajk_" + "example", endpoint="https://example.com/", session=session)
 
     def check(body):
-        post.return_value = SimpleNamespace(status_code=200, content=json.dumps(body).encode())
+        session.post.return_value = SimpleNamespace(status_code=200, content=json.dumps(body).encode())
         return client.checkpoint({"surface": "api", "checkpoint": "signup"})
 
-    assert check(verdict) == {**verdict, "verdict": "block", "degraded": False}
-    assert post.call_args.args == ("https://example.com/v1/trust/checkpoints",)
+    assert check(verdict) == {**verdict, "degraded": False}
+    assert session.post.call_args.args == ("https://example.com/v1/trust/checkpoints",)
     client.checkpoint(
         {"surface": "api", "checkpoint": "signup", "request": {"userAgent": "explicit"}},
         incoming_request={"HTTP_USER_AGENT": "browser", "HTTP_X_AGENTRAIL_SELF_TEST": "test"},
     )
-    assert post.call_args.kwargs["headers"] == {"Authorization": "Bearer ajk_example"}
-    assert post.call_args.kwargs["json"] == {
+    assert session.post.call_args.kwargs["headers"] == {"Authorization": "Bearer ajk_example"}
+    assert session.post.call_args.kwargs["json"] == {
         "surface": "api",
         "checkpoint": "signup",
         "selfTestToken": "test",
@@ -69,27 +68,26 @@ def test_checkpoint_validates_before_enforcing(monkeypatch):
         dict(rung=True),
     ):
         result = check({**verdict, **patch})
-        assert result["degraded"] and result["verdict"] == "allow", patch
+        assert result["degraded"] and result["recommendedAction"] == "allow", patch
 
 
-def test_checkpoint_distinguishes_bad_credentials_from_outages(monkeypatch):
-    post = Mock()
-    monkeypatch.setattr(requests, "post", post)
+def test_checkpoint_distinguishes_bad_credentials_from_outages():
+    session = Mock(spec=requests.Session)
     with pytest.raises(ar.TrustClientConfigError):
-        ar.TrustClient("ajp_" + "example")
+        ar.TrustClient("   ")
     reported = []
-    client = ar.TrustClient("ajs_" + "example", on_error=reported.append)
+    client = ar.TrustClient("sk_example", on_error=reported.append, session=session)
     for status in (401, 403):
-        post.return_value.status_code = status
+        session.post.return_value.status_code = status
         with pytest.raises(ar.TrustClientConfigError) as caught:
             client.checkpoint({})
         assert caught.value.status == status
     for status in (500, 200):
-        post.return_value.status_code = status
-        post.return_value.content = b"{"
+        session.post.return_value.status_code = status
+        session.post.return_value.content = b"{"
         assert client.checkpoint({})["degraded"]
     for error in (requests.Timeout(), requests.ConnectionError()):
-        post.side_effect = error
+        session.post.side_effect = error
         assert client.checkpoint({})["degraded"]
 
     assert [error.code for error in reported] == [
@@ -124,10 +122,11 @@ def test_incoming_request_ignores_untrusted_addresses_and_empty_tokens():
     ]
     for scope in scopes:
         extracted = ar.extract_trust_request(scope)
-        assert extracted["request"]["ip"] == "192.0.2.3"
+        assert "ip" not in extracted["request"]
         assert extracted["request"]["mcpProtocolVersion"] == "2026-07-28"
         assert extracted["actorToken"] == "actor"
         assert "selfTestToken" not in extracted
+        assert ar.extract_trust_request(scope, trust_peer_address=True)["request"]["ip"] == "192.0.2.3"
         assert ar.incoming_request(scope, trusted_proxy_headers=True)["request"]["ip"] == "192.0.2.1"
         assert ar.incoming_request(scope, ip="192.0.2.4")["request"]["ip"] == "192.0.2.4"
     assert ar.incoming_request({"QUERY_STRING": "agentrail_self_test=test"})["selfTestToken"] == "test"
@@ -140,8 +139,8 @@ def test_incoming_request_ignores_untrusted_addresses_and_empty_tokens():
 
 
 def test_agent_guidance_obeys_enforcement_and_available_claim_link():
-    for verdict in ("challenge", "block"):
-        outcome = {"enforced": False, "verdict": verdict}
+    for action in ("step_up", "block"):
+        outcome = {"enforced": False, "recommendedAction": action}
         assert ar.effective_trust_action(outcome) == "allow"
         assert ar.format_agent_trust_response(outcome) is None
     outcome = {"enforced": True, "recommendedAction": "require_owner_claim"}
@@ -165,13 +164,13 @@ def test_webhook_compares_every_rotating_key_and_signature(monkeypatch):
     assert not ar.verify_trust_webhook(payload, header, one, now=424)
 
 
-def test_cli_and_mcp_metadata_reach_checkpoints_only(monkeypatch):
+def test_cli_and_mcp_metadata_reach_checkpoints_only():
     machine = "ab" * 32
-    header = CONTRACT["cliHeader"]["vectors"]["header"]["value"] + f', started_by=agent, machine_id="{machine}"'
+    header = CONTRACT["cliHeader"]["vectors"]["header"]["value"] + f', mid="{machine}"'
     attrs = cli_attributes(header, lambda _: "hashed")
     base_header = CONTRACT["cliHeader"]["vectors"]["header"]["value"]
     assert attrs == cli_attributes(base_header, lambda _: "hashed")
-    assert attrs == cli_attributes(base_header + ', machine_id="invalid"', lambda _: "hashed")
+    assert attrs == cli_attributes(base_header + ', mid="invalid"', lambda _: "hashed")
     extracted = ar.incoming_request({"HTTP_X_AGENTRAIL_CLI": header})["request"]
     assert extracted["cliStartedBy"] == "agent" and extracted["cliMachineId"] == machine
     ctx = SimpleNamespace(
@@ -185,10 +184,9 @@ def test_cli_and_mcp_metadata_reach_checkpoints_only(monkeypatch):
     )
     facts = mcp_trust_request(Mock(request_context=ctx.request_context))
     assert facts == {"mcpProtocolVersion": "2026-07-28", "mcpCapabilities": ["experimental", "roots"]}
-    post = Mock()
-    post.return_value.status_code = 500
-    monkeypatch.setattr(requests, "post", post)
-    ar.TrustClient("ajs_" + "example").checkpoint(
+    session = Mock(spec=requests.Session)
+    session.post.return_value.status_code = 500
+    ar.TrustClient("ajk_" + "example", session=session).checkpoint(
         {"surface": "mcp", "checkpoint": "mcp_connected"},
         mcp_protocol_version=facts["mcpProtocolVersion"],
         mcp_capabilities=facts["mcpCapabilities"],
@@ -196,7 +194,7 @@ def test_cli_and_mcp_metadata_reach_checkpoints_only(monkeypatch):
         cli_machine_id=machine,
         self_test_token="test",
     )
-    assert post.call_args.kwargs["json"] == {
+    assert session.post.call_args.kwargs["json"] == {
         "surface": "mcp",
         "checkpoint": "mcp_connected",
         "selfTestToken": "test",

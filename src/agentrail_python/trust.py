@@ -5,14 +5,16 @@ from __future__ import annotations
 
 import hmac
 import ipaddress
+import json
+import math
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
-from typing import Annotated, Any, Literal, cast
+from types import TracebackType
+from typing import Any, Literal, cast
 from urllib.parse import parse_qs
 
 import requests
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ._cli import read_cli_header
 from ._options import CaptureCode, CaptureError, http_endpoint, report_capture_error
@@ -20,68 +22,120 @@ from ._suppression import reporting
 
 DEFAULT_TRUST_ENDPOINT = "https://api.agentrail.co"
 
-_Text = Annotated[str, Field(min_length=1)]
-_Mode = Literal["active", "shadow"]
-_Action = Literal[
-    "allow", "allow_sandbox", "allow_with_owner_invite", "require_owner_claim", "step_up", "withhold_free_tier", "block"
-]
-_Rung = Annotated[int, Field(ge=1, le=3)]
-
-
-class _WireModel(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
-
-
-class _Rule(_WireModel):
-    ruleId: _Text
-    ruleName: _Text
-    mode: _Mode
-    rung: _Rung
-    recommendedAction: _Action
-
-
-class _Reason(_WireModel):
-    signal: _Text
-    summary: _Text
-
-
-class _Cluster(_WireModel):
-    primaryClusterId: _Text | None
-    linkedAccounts24h: Annotated[int, Field(ge=0, le=9007199254740991)]
-
-
-class _Verdict(_WireModel):
-    checkpointId: _Text
-    mode: _Mode
-    enforced: bool
-    actorClass: Literal["human", "delegated_agent", "autonomous_agent", "crawler", "spoofed", "unknown"]
-    accountability: Literal["verified_operator", "claimed_owner", "anonymous_agent", "none"]
-    behavioralDisposition: Literal[
+_MODES = frozenset({"active", "shadow"})
+_ACTIONS = frozenset(
+    {
+        "allow",
+        "allow_sandbox",
+        "allow_with_owner_invite",
+        "require_owner_claim",
+        "step_up",
+        "withhold_free_tier",
+        "block",
+    }
+)
+_ACTOR_CLASSES = frozenset({"human", "delegated_agent", "autonomous_agent", "crawler", "spoofed", "unknown"})
+_ACCOUNTABILITIES = frozenset({"verified_operator", "claimed_owner", "anonymous_agent", "none"})
+_DISPOSITIONS = frozenset(
+    {
         "welcome_delegated_agent",
         "welcome_evaluating_agent",
         "crawler",
         "suspicious_scraper_or_prober",
         "malicious_spoofer",
         "unknown",
-    ]
-    rung: _Rung
-    riskLevel: Literal["low", "medium", "high", "critical"]
-    confidence: Literal["low", "medium", "high"]
-    recommendedAction: _Action
-    signals: list[_Text]
-    reasons: list[_Reason]
-    matchedRule: _Rule | None
-    shadowRuleMatches: list[_Rule]
-    cluster: _Cluster
-    pAgent: Annotated[float, Field(ge=0, le=1)] = 0
-    engineVersion: _Text
+    }
+)
+_RISK_LEVELS = frozenset({"low", "medium", "high", "critical"})
+_CONFIDENCES = frozenset({"low", "medium", "high"})
+_MAX_SAFE_INT = 9_007_199_254_740_991
+_CLI_STARTED_BY = {"agent": "agent", "ci": "ci", "interactive": "terminal", "non-interactive": "script"}
+
+
+def _non_empty_str(value: object) -> bool:
+    return type(value) is str and len(value) > 0
+
+
+def _strict_int(value: object, low: int, high: int) -> bool:
+    return type(value) is int and low <= value <= high
+
+
+def _valid_rule(value: object) -> bool:
+    if not isinstance(value, dict):
+        return False
+    rule = cast(dict[str, object], value)
+    return (
+        _non_empty_str(rule.get("ruleId"))
+        and _non_empty_str(rule.get("ruleName"))
+        and rule.get("mode") in _MODES
+        and _strict_int(rule.get("rung"), 1, 3)
+        and rule.get("recommendedAction") in _ACTIONS
+    )
+
+
+def _valid_reason(value: object) -> bool:
+    if not isinstance(value, dict):
+        return False
+    reason = cast(dict[str, object], value)
+    return _non_empty_str(reason.get("signal")) and _non_empty_str(reason.get("summary"))
+
+
+def _parse_verdict(raw: bytes) -> dict[str, Any] | None:
+    try:
+        parsed: object = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    body = cast(dict[str, Any], parsed)
+    signals = body.get("signals")
+    reasons = body.get("reasons")
+    matched_rule = body.get("matchedRule")
+    shadow_matches = body.get("shadowRuleMatches")
+    cluster = body.get("cluster")
+    p_agent = body.get("pAgent")
+    if not (
+        _non_empty_str(body.get("checkpointId"))
+        and body.get("mode") in _MODES
+        and type(body.get("enforced")) is bool
+        and body.get("actorClass") in _ACTOR_CLASSES
+        and body.get("accountability") in _ACCOUNTABILITIES
+        and body.get("behavioralDisposition") in _DISPOSITIONS
+        and _strict_int(body.get("rung"), 1, 3)
+        and body.get("riskLevel") in _RISK_LEVELS
+        and body.get("confidence") in _CONFIDENCES
+        and body.get("recommendedAction") in _ACTIONS
+        and isinstance(signals, list)
+        and all(_non_empty_str(item) for item in cast(list[object], signals))
+        and isinstance(reasons, list)
+        and all(_valid_reason(item) for item in cast(list[object], reasons))
+        and "matchedRule" in body
+        and (matched_rule is None or _valid_rule(matched_rule))
+        and isinstance(shadow_matches, list)
+        and all(_valid_rule(item) for item in cast(list[object], shadow_matches))
+        and isinstance(cluster, dict)
+        and _non_empty_str(body.get("engineVersion"))
+    ):
+        return None
+    cluster_dict = cast(dict[str, object], cluster)
+    primary_id = cluster_dict.get("primaryClusterId")
+    if not (
+        "primaryClusterId" in cluster_dict
+        and (primary_id is None or _non_empty_str(primary_id))
+        and _strict_int(cluster_dict.get("linkedAccounts24h"), 0, _MAX_SAFE_INT)
+    ):
+        return None
+    if p_agent is not None and (
+        type(p_agent) not in (int, float) or not math.isfinite(p_agent) or not 0 <= p_agent <= 1
+    ):
+        return None
+    return body
 
 
 def _degraded(on_error: Callable[[CaptureError], None] | None, code: CaptureCode) -> dict[str, Any]:
     report_capture_error(on_error, CaptureError(code, "trust", 1))
     return dict(
         degraded=True,
-        verdict="allow",
         mode="active",
         enforced=False,
         actorClass="unknown",
@@ -111,9 +165,19 @@ def _text(value: object, limit: int) -> str | None:
 
 
 def extract_trust_request(
-    incoming_request: Any, *, trusted_proxy_headers: bool = False, ip: str | None = None
+    incoming_request: Any,
+    *,
+    trusted_proxy_headers: bool = False,
+    trust_peer_address: bool = False,
+    ip: str | None = None,
 ) -> dict[str, Any]:
-    """Extract checkpoint fields from an ASGI scope, WSGI environ or framework request."""
+    """Extract checkpoint fields from an ASGI scope, WSGI environ or framework request.
+
+    Client IP headers are read only when ``trusted_proxy_headers=True``. The TCP
+    peer address (``REMOTE_ADDR`` / ASGI ``client``) is read only when
+    ``trust_peer_address=True`` (safe only when no reverse proxy sits in front
+    of the app). Prefer passing an explicit ``ip`` resolved by your framework.
+    """
     raw = getattr(
         incoming_request,
         "scope",
@@ -153,7 +217,8 @@ def extract_trust_request(
         if trusted_proxy_headers
         else ()
     )
-    for candidate in (ip,) if ip is not None else (*forwarded, peer):
+    peer_candidates = (peer,) if trust_peer_address else ()
+    for candidate in (ip,) if ip is not None else (*forwarded, *peer_candidates):
         address = _text(candidate, 64)
         if address and "%" not in address:
             try:
@@ -166,10 +231,7 @@ def extract_trust_request(
             facts[field] = value
     cli = read_cli_header(headers.get("x-agentrail-cli"), trust=True)
     if cli:
-        facts["cliStartedBy"] = (
-            cli.started_by
-            or {"agent": "agent", "ci": "ci", "interactive": "terminal", "non-interactive": "script"}[cli.mode]
-        )
+        facts["cliStartedBy"] = _CLI_STARTED_BY[cli.mode]
         if cli.machine_id:
             facts["cliMachineId"] = cli.machine_id
     result: dict[str, Any] = {"request": facts} if facts else {}
@@ -195,7 +257,7 @@ incoming_request = extract_trust_request
 
 
 class TrustClientConfigError(ValueError):
-    """Invalid server-side credentials."""
+    """Invalid server-side credentials or client configuration."""
 
     def __init__(self, message: str, status: int | None = None):
         super().__init__(message)
@@ -209,23 +271,47 @@ class TrustClient:
         *,
         endpoint: str = DEFAULT_TRUST_ENDPOINT,
         timeout: float = 0.4,
+        trusted_proxy_headers: bool = False,
+        trust_peer_address: bool = False,
         on_error: Callable[[CaptureError], None] | None = None,
+        session: requests.Session | None = None,
     ):
-        if not secret_key.startswith(("ajk_", "ajs_")) or len(secret_key) == 4:
-            raise TrustClientConfigError("Expected an Agentrail server API key")
+        trimmed_key = secret_key.strip()
+        if not trimmed_key:
+            raise TrustClientConfigError("Expected a non-empty Agentrail server secret key")
         if http_endpoint(endpoint) is None or timeout <= 0:
             raise TrustClientConfigError("Expected an absolute HTTP(S) endpoint and a positive timeout")
         self._on_error = on_error
-        self._secret_key = secret_key
+        self._secret_key = trimmed_key
         self._url = endpoint.rstrip("/") + "/v1/trust/checkpoints"
         self._timeout = timeout
+        self._trusted_proxy_headers = trusted_proxy_headers
+        self._trust_peer_address = trust_peer_address
+        self._owns_session = session is None
+        self._session = session if session is not None else requests.Session()
+
+    def close(self) -> None:
+        if self._owns_session:
+            self._session.close()
+
+    def __enter__(self) -> TrustClient:
+        return self
+
+    def __exit__(
+        self,
+        _exc_type: type[BaseException] | None,
+        _exc: BaseException | None,
+        _tb: TracebackType | None,
+    ) -> None:
+        self.close()
 
     def checkpoint(
         self,
         payload: Mapping[str, Any],
         *,
         incoming_request: Any = None,
-        trusted_proxy_headers: bool = False,
+        trusted_proxy_headers: bool | None = None,
+        trust_peer_address: bool | None = None,
         ip: str | None = None,
         mcp_protocol_version: str | None = None,
         mcp_capabilities: Sequence[str] | None = None,
@@ -235,7 +321,14 @@ class TrustClient:
     ) -> dict[str, Any]:
         body = dict(payload)
         if incoming_request is not None:
-            extracted = extract_trust_request(incoming_request, trusted_proxy_headers=trusted_proxy_headers, ip=ip)
+            extracted = extract_trust_request(
+                incoming_request,
+                trusted_proxy_headers=(
+                    self._trusted_proxy_headers if trusted_proxy_headers is None else trusted_proxy_headers
+                ),
+                trust_peer_address=self._trust_peer_address if trust_peer_address is None else trust_peer_address,
+                ip=ip,
+            )
             if facts := extracted.get("request"):
                 body["request"] = {**facts, **body.get("request", {})}
             body = {**extracted, **body}
@@ -256,7 +349,7 @@ class TrustClient:
             body["selfTestToken"] = self_test_token
         try:
             with reporting():
-                response = requests.post(
+                response = self._session.post(
                     self._url,
                     json=body,
                     headers={"Authorization": f"Bearer {self._secret_key}"},
@@ -269,23 +362,22 @@ class TrustClient:
             raise TrustClientConfigError(f"Server API key refused (HTTP {response.status_code})", response.status_code)
         if response.status_code != 200:
             return _degraded(self._on_error, "trust_unavailable")
-        try:
-            verdict = _Verdict.model_validate_json(response.content)
-        except ValidationError:
+        verdict = _parse_verdict(response.content)
+        if verdict is None:
             return _degraded(self._on_error, "trust_invalid_response")
-        return {**verdict.model_dump(exclude_unset=True), "degraded": False, "verdict": verdict.recommendedAction}
+        return {**verdict, "degraded": False}
 
 
 create_trust_client = TrustClient
 
 
 def effective_trust_action(outcome: Mapping[str, Any]) -> str:
-    if not outcome["enforced"]:
+    if not outcome.get("enforced"):
         return "allow"
-    return outcome["recommendedAction"] if "recommendedAction" in outcome else outcome["verdict"]
+    return cast(str, outcome["recommendedAction"])
 
 
-_GUIDANCE = {
+_GUIDANCE: dict[str, tuple[int, str, str]] = {
     "allow_sandbox": (
         200,
         "sandbox_access_granted",
@@ -301,9 +393,16 @@ _GUIDANCE = {
         "owner_claim_required",
         "A human account owner must claim this agent before continuing.",
     ),
-    "challenge": (403, "verification_required", "Additional account verification is required."),
-    "step_up": (403, "verification_required", "Additional account verification is required."),
-    "withhold_free_tier": (402, "free_tier_withheld", "Add a payment method or verify ownership to unlock credits."),
+    "step_up": (
+        403,
+        "verification_required",
+        "Additional account verification is required before completing this action.",
+    ),
+    "withhold_free_tier": (
+        402,
+        "free_tier_withheld",
+        "Account created without complimentary credits. Add a payment method or verify ownership to unlock credits.",
+    ),
     "block": (403, "access_blocked", "This request cannot be completed automatically."),
 }
 
@@ -321,7 +420,7 @@ def format_agent_trust_response(
     status, code, message = _GUIDANCE[action]
     if claim_url and action in ("require_owner_claim", "allow_with_owner_invite", "allow_sandbox"):
         message += " Share the claim URL with the account owner."
-    body = dict(action=action, code=code, message=message)
+    body: dict[str, Any] = dict(action=action, code=code, message=message)
     for key, url in (("claimUrl", claim_url), ("mcpEndpoint", mcp_endpoint), ("docsUrl", docs_url)):
         if url:
             body[key] = url

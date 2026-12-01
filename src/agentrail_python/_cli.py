@@ -48,7 +48,6 @@ class CliHeader:
     agent_version: str | None = None
     evidence: tuple[str, ...] | None = None
     command: str | None = None
-    started_by: str | None = None
     machine_id: str | None = None
 
 
@@ -144,10 +143,7 @@ def read_cli_header(value: str | None, *, trust: bool = False) -> CliHeader | No
             agent=_optional(fields, "agent", _AGENT),
             agent_version=_optional(fields, "agentv", _TEXT),
             evidence=_evidence(fields),
-            started_by=_token(fields, "started_by", ("agent", "ci", "terminal", "script"))
-            if trust and "started_by" in fields
-            else None,
-            machine_id=_optional(fields, "machine_id", _MACHINE_ID) if trust else None,
+            machine_id=_optional(fields, "mid", _MACHINE_ID) if trust else None,
             command=_optional(fields, "cmd", _COMMAND),
         )
     except _Unread:
