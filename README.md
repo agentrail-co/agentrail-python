@@ -120,6 +120,45 @@ records nothing and reports `entry_not_recording` to `on_error`.
 With `DD_TRACE_OTEL_ENABLED` and `import ddtrace.auto`, import ddtrace before
 `agentrail_python`, as Datadog asks anyway.
 
+### Actor Trust checkpoints
+
+Use a server API key at account checkpoints such as signup. The synchronous
+client accepts the checkpoint contract's JSON field names. In an async route,
+run the call in a worker thread (for example with `asyncio.to_thread`).
+
+```python
+trust = ar.create_trust_client(os.environ["AGENTRAIL_SECRET_KEY"])
+outcome = trust.checkpoint(
+    {"surface": "api", "checkpoint": "signup", "principalId": account.id},
+    incoming_request=request,
+)
+guidance = ar.format_agent_trust_response(outcome, claim_url=claim_url)
+if guidance:
+    return JSONResponse(guidance["body"], status_code=guidance["status"])
+```
+
+An ASGI scope, WSGI environ, Starlette/FastAPI, Flask or Django request
+supplies the peer address, user agent, header names, actor cookie and self-test
+marker. Only set `trusted_proxy_headers=True` behind a proxy that overwrites
+the forwarding headers. Pass `ip=` for a client address resolved by your app.
+Values supplied in the checkpoint's `request` dictionary take precedence.
+CLI requests can supply the starter and salted machine proof. For MCP
+handlers, pass `{"request": mcp_trust_request(ctx), ...}` using
+`agentrail_python.mcp.mcp_trust_request`. A caller that already knows the
+facts can pass `mcp_protocol_version`, `mcp_capabilities`, `cli_started_by`,
+`cli_machine_id` and `self_test_token` as checkpoint keyword arguments.
+
+`effective_trust_action(outcome)` returns `"allow"` in shadow mode. An
+unavailable service or malformed verdict allows the request to proceed and
+sets `outcome["degraded"]`. Pass `on_error=` to receive the diagnostic.
+HTTP 401 and 403 raise `TrustClientConfigError` with the HTTP status.
+
+For webhooks, call `verify_trust_webhook(raw_body, signature_header, secrets)`
+before decoding the body. Pass the exact received bytes and the
+`x-agentrail-trust-signature` value. During the 24-hour rotation window,
+pass both the current and previous secrets, then remove the previous one.
+Each delivery has a five-minute timestamp tolerance.
+
 ### MCP
 
 With the official `mcp` SDK, add the middleware first. Each JSON-RPC message

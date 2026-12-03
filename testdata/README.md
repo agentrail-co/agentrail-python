@@ -3,9 +3,9 @@
 Copied, never edited here. Update them where they are made and copy them again.
 
 - `sdk-contract.json` is copied byte for byte from Argus
-  `apps/api/sdk-contract.json` at commit `4a6319440`, branch
-  `feat/expand-harness-detection` (agentrail-co/argus#1025; SHA-256
-  `dbb86cd937b3884e6db1743a1f608b4829a2347f3e591cfee971314f4ecd11ab`). It includes `cliHeader` (the `x-agentrail-cli` header a customer's
+  `apps/api/sdk-contract.json` at commit `1112f3d027`, branch
+  `t3/actor-trust-pr5-web-ui` (SHA-256
+  `9e2044ba2c61709e6a913e567b075e4dd432e418b45569c1960ddf02485d6e37`). It includes `cliHeader` (the `x-agentrail-cli` header a customer's
   CLI sends, how it is read, and its vectors), `otlp.cliAttributes` and
   `otlp.cliSpans`, which the middleware sends, and the event's `cli`; and
   `otlp.mcpAttributes`, `otlp.mcpSpans` (a tool whose handler raised is a

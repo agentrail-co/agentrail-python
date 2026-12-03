@@ -59,7 +59,13 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from mcp.server.mcpserver import Context
 from mcp.shared.exceptions import MCPError
-from mcp_types import CLIENT_INFO_META_KEY, INTERNAL_ERROR, INVALID_PARAMS, PROTOCOL_VERSION_META_KEY
+from mcp_types import (
+    CLIENT_CAPABILITIES_META_KEY,
+    CLIENT_INFO_META_KEY,
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
+    PROTOCOL_VERSION_META_KEY,
+)
 from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 from opentelemetry import context as otel_context
 from opentelemetry.trace import Span, SpanContext, StatusCode, TraceFlags
@@ -216,6 +222,45 @@ def _client_details(ctx: Any, method: str, params: Mapping[str, Any] | None) -> 
             return _text(details.get("name"), 128), _text(details.get("version"), 128)
     info = getattr(getattr(getattr(ctx, "session", None), "client_params", None), "client_info", None)
     return _text(getattr(info, "name", None), 128), _text(getattr(info, "version", None), 128)
+
+
+def _capabilities(ctx: Any, method: str, params: Mapping[str, Any] | None) -> tuple[str, ...] | None:
+    params = params or {}
+    meta = params.get("_meta")
+    if method == "initialize":
+        value = params.get("capabilities")
+    elif isinstance(meta, Mapping) and CLIENT_CAPABILITIES_META_KEY in meta:
+        value = cast(Mapping[str, object], meta)[CLIENT_CAPABILITIES_META_KEY]
+    else:
+        client = getattr(getattr(ctx, "session", None), "client_params", None)
+        value = getattr(client, "capabilities", None)
+        if isinstance(value, BaseModel):
+            value = value.model_dump(by_alias=True, exclude_none=True)
+    if not isinstance(value, Mapping):
+        return None
+    return tuple(
+        sorted(
+            k
+            for k in cast(Mapping[object, object], value)
+            if isinstance(k, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,63}", k)
+        )[:50]
+    )
+
+
+def mcp_trust_request(context: Context[Any, Any]) -> dict[str, Any]:
+    """Checkpoint request facts from the current MCP handler's Context."""
+    ctx = context.request_context
+    protocol = _carried_protocol(ctx, ctx.method, ctx.params)
+    if not protocol:
+        client = getattr(getattr(ctx, "session", None), "client_params", None)
+        protocol = _text(getattr(client, "protocol_version", None), 64)
+    capabilities = _capabilities(ctx, ctx.method, ctx.params)
+    facts: dict[str, Any] = {}
+    if protocol:
+        facts["mcpProtocolVersion"] = protocol
+    if capabilities is not None:
+        facts["mcpCapabilities"] = list(capabilities)
+    return facts
 
 
 def _carried_protocol(ctx: Any, method: str, params: Mapping[str, Any] | None) -> str | None:

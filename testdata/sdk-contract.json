@@ -1055,6 +1055,10 @@
                     "sdkVersion": {
                       "type": "string",
                       "pattern": "^[\\x20-\\x7e]{1,64}$"
+                    },
+                    "machineId": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$"
                     }
                   },
                   "required": [
@@ -1281,6 +1285,11 @@
                   "additionalProperties": false
                 }
               ]
+            },
+            "selfTestToken": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
             }
           },
           "required": [
@@ -2385,6 +2394,129 @@
           ],
           "additionalProperties": false
         }
+      },
+      "trust": {
+        "type": "object",
+        "properties": {
+          "baseToken": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "cadence": {
+            "type": "object",
+            "properties": {
+              "modality": {
+                "type": "string",
+                "enum": [
+                  "mouse",
+                  "touch",
+                  "pen",
+                  "keyboard",
+                  "unknown"
+                ]
+              },
+              "clicks": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "teleportClicks": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "pointerMoves": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "dispatchedMoveShare": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "keyPresses": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "interkeyMedianMs": {
+                "anyOf": [
+                  {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "holdMedianMs": {
+                "anyOf": [
+                  {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "scriptedFields": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "formFillMs": {
+                "anyOf": [
+                  {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "zeroExploration": {
+                "type": "boolean"
+              },
+              "llmPauseBurstRatio": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "browserAgentHandoff": {
+                "type": "boolean"
+              },
+              "webmcpToolExecuted": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "modality",
+              "clicks",
+              "teleportClicks",
+              "pointerMoves",
+              "dispatchedMoveShare",
+              "keyPresses",
+              "interkeyMedianMs",
+              "holdMedianMs",
+              "scriptedFields",
+              "formFillMs",
+              "zeroExploration",
+              "llmPauseBurstRatio"
+            ],
+            "additionalProperties": false
+          },
+          "selfTestToken": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "additionalProperties": false
       }
     },
     "required": [

@@ -32,9 +32,21 @@ from ._options import (
 from ._privacy import StructuredLog
 from ._queue import QueueStats
 from ._version import VERSION
+from .trust import (
+    DEFAULT_TRUST_ENDPOINT,
+    TrustClient,
+    TrustClientConfigError,
+    create_trust_client,
+    effective_trust_action,
+    extract_trust_request,
+    format_agent_trust_response,
+    incoming_request,
+    verify_trust_webhook,
+)
 
 __version__ = VERSION
 __all__ = [
+    "DEFAULT_TRUST_ENDPOINT",
     "VERSION",
     "AuthorizedOperation",
     "CaptureCode",
@@ -60,6 +72,14 @@ __all__ = [
     "QueueStats",
     "StructuredLog",
     "Surface",
+    "TrustClient",
+    "TrustClientConfigError",
     "VerifiedIdentity",
+    "create_trust_client",
+    "effective_trust_action",
+    "extract_trust_request",
+    "format_agent_trust_response",
+    "incoming_request",
     "init",
+    "verify_trust_webhook",
 ]
