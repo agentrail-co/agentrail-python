@@ -122,14 +122,16 @@ With `DD_TRACE_OTEL_ENABLED` and `import ddtrace.auto`, import ddtrace before
 
 ### Actor Trust checkpoints
 
-Use a server API key at account checkpoints such as signup. The synchronous
-client accepts the checkpoint contract's JSON field names. In an async route,
-run the call in a worker thread (for example with `asyncio.to_thread`).
+Use a server API key at account checkpoints such as signup. Pass Python
+field names such as `principal_id`. Existing wire field names also work. For
+async routes, install `agentrail-python[httpx]` and use
+`await AsyncTrustClient(...).checkpoint(...)`. Use a client per application
+and close it at shutdown with `close()` or `await aclose()`.
 
 ```python
 trust = ar.create_trust_client(os.environ["AGENTRAIL_SECRET_KEY"])
 outcome = trust.checkpoint(
-    {"surface": "api", "checkpoint": "signup", "principalId": account.id},
+    {"surface": "api", "checkpoint": "signup", "principal_id": account.id},
     incoming_request=request,
 )
 guidance = ar.format_agent_trust_response(outcome, claim_url=claim_url)
@@ -138,11 +140,12 @@ if guidance:
 ```
 
 An ASGI scope, WSGI environ, Starlette/FastAPI, Flask or Django request
-supplies the peer address, user agent, header names, actor cookie and self-test
-marker. Only set `trusted_proxy_headers=True` behind a proxy that overwrites
+supplies the user agent, header names, actor cookie and self-test marker.
+Reading the direct peer address requires `trust_peer_address=True`. Only set `trusted_proxy_headers=True` behind a proxy that overwrites
 the forwarding headers. Pass `ip=` for a client address resolved by your app.
 Values supplied in the checkpoint's `request` dictionary take precedence.
-CLI requests can supply the starter and salted machine proof. For MCP
+CLI requests can supply the starter and a hashed machine identifier using
+`detect_cli_started_by()` and `get_cli_machine_id(namespace="my-cli")`. For MCP
 handlers, pass `{"request": mcp_trust_request(ctx), ...}` using
 `agentrail_python.mcp.mcp_trust_request`. A caller that already knows the
 facts can pass `mcp_protocol_version`, `mcp_capabilities`, `cli_started_by`,
@@ -150,12 +153,23 @@ facts can pass `mcp_protocol_version`, `mcp_capabilities`, `cli_started_by`,
 
 `effective_trust_action(outcome)` returns `"allow"` in shadow mode. An
 unavailable service or malformed verdict allows the request to proceed and
-sets `outcome["degraded"]`. Pass `on_error=` to receive the diagnostic.
+sets `outcome["degraded"]`. Pass `on_degraded(reason, error)` as a callback
+to receive diagnostics. Each call gets an idempotency key unless you provide
+one. Schedule `flush_pending_replays()` to retry failed checkpoints while the
+process is running. The in-memory queue holds 256 checkpoints by default and
+drops the oldest entry when full. Queued payloads contain the checkpoint data
+you sent. Both clients use a 400 ms HTTP timeout by default and refuse redirects.
 HTTP 401 and 403 raise `TrustClientConfigError` with the HTTP status.
 
-For webhooks, call `verify_trust_webhook(raw_body, signature_header, secrets)`
-before decoding the body. Pass the exact received bytes and the
-`x-agentrail-trust-signature` value. During the 24-hour rotation window,
+Use `get_grant(account_id, account_kind="org")` to check an account's standing
+grant. Fresh grants are cached for 60 seconds by default. Expired entries are
+revalidated with their ETag when available. Pass `bypass_cache=True` to
+revalidate immediately. During an outage, a cached result can come back with
+both `from_cache` and `degraded` set. An HTTP 404 produces `grant=None`.
+
+For webhooks, call `verify_trust_webhook(raw_body, headers, secrets)` with the
+exact received bytes, then call `parse_trust_grant_revoked_webhook(raw_body)`
+once verification succeeds. During the 24-hour rotation window,
 pass both the current and previous secrets, then remove the previous one.
 Each delivery has a five-minute timestamp tolerance.
 

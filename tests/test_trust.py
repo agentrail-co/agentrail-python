@@ -8,15 +8,15 @@ import pytest
 import requests
 
 import agentrail_python as ar
-from agentrail_python import trust
+from agentrail_python import trust_webhook
 from agentrail_python._cli import cli_attributes
 from agentrail_python.mcp import mcp_trust_request
 from support import CONTRACT
 
 
-def test_checkpoint_validates_before_enforcing():
+def _verdict():
     rule = dict(ruleId="rule", ruleName="Block", mode="active", rung=3, recommendedAction="block")
-    verdict = dict(
+    return dict(
         checkpointId="checkpoint",
         mode="active",
         enforced=True,
@@ -34,6 +34,10 @@ def test_checkpoint_validates_before_enforcing():
         cluster=dict(primaryClusterId=None, linkedAccounts24h=0),
         engineVersion="test",
     )
+
+
+def test_checkpoint_validates_before_enforcing():
+    verdict = _verdict()
     session = Mock(spec=requests.Session)
     client = ar.create_trust_client("ajk_" + "example", endpoint="https://example.com/", session=session)
 
@@ -48,7 +52,9 @@ def test_checkpoint_validates_before_enforcing():
         incoming_request={"HTTP_USER_AGENT": "browser", "HTTP_X_AGENTRAIL_SELF_TEST": "test"},
     )
     assert session.post.call_args.kwargs["headers"] == {"Authorization": "Bearer ajk_example"}
-    assert session.post.call_args.kwargs["json"] == {
+    wire = session.post.call_args.kwargs["json"]
+    assert wire.pop("idempotencyKey")
+    assert wire == {
         "surface": "api",
         "checkpoint": "signup",
         "selfTestToken": "test",
@@ -66,6 +72,8 @@ def test_checkpoint_validates_before_enforcing():
         dict(pAgent=2),
         dict(signals=[""]),
         dict(rung=True),
+        dict(recommendedAction=[]),
+        dict(pAgent=None),
     ):
         result = check({**verdict, **patch})
         assert result["degraded"] and result["recommendedAction"] == "allow", patch
@@ -156,7 +164,7 @@ def test_webhook_compares_every_rotating_key_and_signature(monkeypatch):
     signature = hmac.digest(one.encode(), b"123." + payload, "sha256").hex()
     header = f"t=123,v1={signature},v1={'0' * 64}"
     compare = Mock(wraps=hmac.compare_digest)
-    monkeypatch.setattr(trust.hmac, "compare_digest", compare)
+    monkeypatch.setattr(trust_webhook.hmac, "compare_digest", compare)
     assert ar.verify_trust_webhook(payload, header, [one, two], now=123)
     assert compare.call_count == 4
     assert ar.verify_trust_webhook(payload, header, [two, one], now=123)
@@ -194,9 +202,262 @@ def test_cli_and_mcp_metadata_reach_checkpoints_only():
         cli_machine_id=machine,
         self_test_token="test",
     )
-    assert session.post.call_args.kwargs["json"] == {
+    wire = session.post.call_args.kwargs["json"]
+    assert wire.pop("idempotencyKey")
+    assert wire == {
         "surface": "mcp",
         "checkpoint": "mcp_connected",
         "selfTestToken": "test",
         "request": {**facts, "cliStartedBy": "agent", "cliMachineId": machine},
     }
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+@pytest.mark.anyio
+async def test_async_checkpoint_refuses_redirect_and_replays_same_key():
+    import httpx
+
+    seen = []
+
+    def handle(request):
+        seen.append((request.url, json.loads(request.content) if request.content else None))
+        if request.url.host == "other.example.com":
+            return httpx.Response(500)
+        return httpx.Response(302, headers={"Location": "https://other.example.com"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle), follow_redirects=True) as transport:
+        async with ar.AsyncTrustClient("example", client=transport) as client:
+            outcome = await client.checkpoint({"surface": "connector", "checkpoint": "signup"})
+            assert outcome["degraded"]
+            assert await client.flush_pending_replays() == 0
+
+    assert len(seen) == 2
+    assert seen[0] == seen[1]
+    assert seen[0][1]["idempotencyKey"]
+
+
+@pytest.mark.parametrize("surface", ["browser", "edge", "api", "mcp", "cli", "connector"])
+def test_snake_case_checkpoint_and_request_facts(surface):
+    session = Mock(spec=requests.Session)
+    session.post.return_value.status_code = 500
+    client = ar.TrustClient("example", session=session, on_error=lambda _error: None)
+    outcome = client.checkpoint(
+        {
+            "surface": surface,
+            "checkpoint": "signup",
+            "principal_id": "example",
+            "email_verified": False,
+            "request": {"user_agent": "explicit"},
+            "behaviour": {"tool_calls_count": 0},
+            "provenance": {"email_verified": "customer_asserted"},
+            "incoming_headers": {
+                "User-Agent": "browser",
+                "Cookie": "agentrail_at=actor",
+                "MCP-Protocol-Version": "2025-11-25",
+                "Signature": "sig",
+                "Signature-Input": "input",
+                "Signature-Agent": "operator",
+                "X-Agentrail-Edge-Attestation": "attestation",
+                "X-Agentrail-Cli-Machine-Id": "machine",
+                "X-Agentrail-Cli-Started-By": "agent",
+                "X-Forwarded-For": "203.0.113.1",
+            },
+            "incoming_url": "https://example.com/path?agentrail_self_test=verification",
+            "trusted_proxy_headers": True,
+        }
+    )
+    assert outcome["degraded"]
+    body = session.post.call_args.kwargs["json"]
+    assert body["surface"] == surface
+    assert body["principalId"] == "example"
+    assert body["emailVerified"] is False
+    assert body["behaviour"] == {"toolCallsCount": 0}
+    assert body["provenance"] == {"emailVerified": "customer_asserted"}
+    assert body["actorToken"] == "actor"
+    assert body["selfTestToken"] == "verification"
+    assert "incomingHeaders" not in body
+    facts = body["request"]
+    assert facts == {
+        "userAgent": "explicit",
+        "ip": "203.0.113.1",
+        "authority": "example.com",
+        "mcpProtocolVersion": "2025-11-25",
+        "signature": "sig",
+        "signatureInput": "input",
+        "signatureAgent": "operator",
+        "edgeAttestation": "attestation",
+        "cliMachineId": "machine",
+        "cliStartedBy": "agent",
+        "headerNames": [
+            "user-agent",
+            "cookie",
+            "mcp-protocol-version",
+            "signature",
+            "signature-input",
+            "signature-agent",
+            "x-agentrail-edge-attestation",
+            "x-agentrail-cli-machine-id",
+            "x-agentrail-cli-started-by",
+            "x-forwarded-for",
+        ],
+    }
+
+
+def test_replay_retains_timeout_request_and_caps_queue():
+    session = Mock(spec=requests.Session)
+    session.post.side_effect = requests.Timeout
+    reasons = []
+    client = ar.TrustClient(
+        "example", session=session, max_pending_replays=1, on_degraded=lambda reason, _error: reasons.append(reason)
+    )
+    for key in ("old", "new"):
+        assert client.checkpoint({"idempotency_key": key})["degraded"]
+    session.post.side_effect = None
+    session.post.return_value.status_code = 503
+    assert client.flush_pending_replays() == 0
+    assert session.post.call_count == 3
+    assert session.post.call_args.kwargs["json"]["idempotencyKey"] == "new"
+    session.post.return_value.status_code = 403
+    with pytest.raises(ar.TrustClientConfigError):
+        client.flush_pending_replays()
+    assert reasons == ["timeout", "timeout", "http_error"]
+
+
+def _grant():
+    return dict(
+        accountHash="example",
+        accountKind="org",
+        state="granted",
+        version=1,
+        effectiveTier=None,
+        reason=None,
+        evidenceClusterIds=[],
+        lastCheckpointId=None,
+        createdAt="2026-01-01T00:00:00.000Z",
+        updatedAt="2026-01-01T00:00:00.000Z",
+    )
+
+
+def test_sync_grant_etag_refresh_stale_and_missing():
+    session = Mock(spec=requests.Session)
+    grant = _grant()
+    session.get.side_effect = [
+        SimpleNamespace(status_code=status, content=content, headers=headers)
+        for status, content, headers in [
+            (200, json.dumps(grant).encode(), {"etag": '"etag"'}),
+            (304, b"", {}),
+            (502, b"", {}),
+            (404, b"", {}),
+            (401, b"", {}),
+        ]
+    ]
+    client = ar.TrustClient("example", session=session)
+    assert client.get_grant("org/1?#", account_kind="org") == dict(grant=grant, from_cache=False, degraded=False)
+    assert session.get.call_args.args[0].endswith("/org%2F1%3F%23?accountKind=org")
+    assert client.get_grant("org/1?#", account_kind="org")["from_cache"]
+    assert session.get.call_count == 1
+    assert client.get_grant("org/1?#", account_kind="org", bypass_cache=True)["from_cache"]
+    assert session.get.call_args.kwargs["headers"]["If-None-Match"] == '"etag"'
+    assert client.get_grant("org/1?#", account_kind="org", bypass_cache=True) == dict(
+        grant=grant,
+        from_cache=True,
+        degraded=True,
+    )
+    assert client.get_grant("org/1?#", account_kind="org", bypass_cache=True)["grant"] is None
+    with pytest.raises(ar.TrustClientConfigError):
+        client.get_grant("org/1?#", account_kind="org", bypass_cache=True)
+
+
+@pytest.mark.anyio
+async def test_async_grant_revalidates_expired_cache_and_propagates_config_error():
+    import httpx
+
+    responses = iter([200, 304, 503, 404, 403])
+
+    def handle(request):
+        status = next(responses)
+        if status in (304, 503, 404):
+            assert request.headers["if-none-match"] == '"etag"'
+        return httpx.Response(status, json=_grant(), headers={"ETag": '"etag"'} if status == 200 else {})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as transport:
+        async with ar.AsyncTrustClient("example", client=transport, cache_ttl=0) as client:
+            assert (await client.get_grant("example", account_kind="org"))["grant"] == _grant()
+            assert (await client.get_grant("example", account_kind="org"))["from_cache"]
+            assert await client.get_grant("example", account_kind="org") == dict(
+                grant=_grant(),
+                from_cache=True,
+                degraded=True,
+            )
+            assert (await client.get_grant("example", account_kind="org"))["grant"] is None
+            with pytest.raises(ar.TrustClientConfigError):
+                await client.get_grant("example", account_kind="org")
+
+
+def test_thin_request_adapters():
+    headers = {"host": "example.com", "x-forwarded-for": "203.0.113.1"}
+    scope = {"headers": [(k.encode(), v.encode()) for k, v in headers.items()]}
+    environ = {"HTTP_HOST": "example.com", "HTTP_X_FORWARDED_FOR": "203.0.113.1"}
+    assert ar.extract_asgi_trust_request(scope) == ar.extract_wsgi_trust_request(environ)
+    assert "ip" not in ar.extract_asgi_trust_request(scope)["request"]
+    ctx = SimpleNamespace(
+        request_context=SimpleNamespace(
+            method="initialize",
+            params={"protocolVersion": "2025-11-25"},
+            request=SimpleNamespace(scope=scope),
+        )
+    )
+    assert ar.extract_mcp_trust_request(ctx, trusted_proxy_headers=True)["request"] == {
+        "authority": "example.com",
+        "ip": "203.0.113.1",
+        "headerNames": ["host", "x-forwarded-for"],
+        "mcpProtocolVersion": "2025-11-25",
+    }
+
+
+def test_cli_launch_context():
+    assert ar.detect_cli_started_by(environ={"CI": "true", "CLAUDECODE": "1"}, is_tty=True) == "agent"
+    assert ar.detect_cli_started_by(environ={"CI": "true"}, is_tty=True) == "ci"
+    assert ar.detect_cli_started_by(environ={"CI": "false"}, is_tty=True) == "terminal"
+    assert ar.detect_cli_started_by(environ={}, is_tty=False) == "script"
+    assert len(ar.get_cli_machine_id()) == 64
+    assert ar.get_cli_machine_id(namespace="one") != ar.get_cli_machine_id(namespace="two")
+
+
+@pytest.mark.anyio
+async def test_async_checkpoint_delivers_queued_request_after_timeout():
+    import httpx
+
+    requests_seen = []
+
+    def handle(request):
+        requests_seen.append(json.loads(request.content))
+        if len(requests_seen) == 1:
+            raise httpx.ReadTimeout("example")
+        return httpx.Response(200, json=_verdict())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as transport:
+        async with ar.AsyncTrustClient("example", client=transport) as client:
+            assert (await client.checkpoint({"surface": "api", "checkpoint": "signup"}))["degraded"]
+            assert await client.flush_pending_replays() == 1
+            assert await client.flush_pending_replays() == 0
+            assert (await client.checkpoint({"surface": "api", "checkpoint": "signup"}))["enforced"]
+
+    assert len(requests_seen) == 3
+    assert requests_seen[0] == requests_seen[1]
+    assert requests_seen[1]["idempotencyKey"] != requests_seen[2]["idempotencyKey"]
+
+
+def test_grant_cache_evicts_least_recently_used_entry():
+    session = Mock(spec=requests.Session)
+    session.get.return_value = SimpleNamespace(status_code=404, content=b"", headers={})
+    client = ar.TrustClient("example", session=session, max_entries=2)
+    for account_id in ("one", "two", "one", "three"):
+        client.get_grant(account_id)
+    assert client.get_grant("one")["from_cache"]
+    assert not client.get_grant("two")["from_cache"]
+    assert session.get.call_count == 4
