@@ -34,6 +34,7 @@ from ._queue import QueueStats
 from ._version import VERSION
 from .trust import (
     DEFAULT_TRUST_ENDPOINT,
+    AsyncTrustClient,
     TrustClient,
     TrustClientConfigError,
     create_trust_client,
@@ -41,13 +42,29 @@ from .trust import (
     extract_trust_request,
     format_agent_trust_response,
     incoming_request,
-    verify_trust_webhook,
 )
+from .trust_cli import detect_cli_started_by, get_cli_machine_id
+from .trust_middleware import extract_asgi_trust_request, extract_mcp_trust_request, extract_wsgi_trust_request
+from .trust_types import (
+    TrustAccountKind,
+    TrustCheckpointInput,
+    TrustCheckpointKind,
+    TrustCheckpointOutcome,
+    TrustDegradedReason,
+    TrustGrant,
+    TrustGrantOutcome,
+    TrustGrantRevokedWebhook,
+    TrustHeaders,
+    TrustRequest,
+    TrustSurface,
+)
+from .trust_webhook import parse_trust_grant_revoked_webhook, verify_trust_webhook
 
 __version__ = VERSION
 __all__ = [
     "DEFAULT_TRUST_ENDPOINT",
     "VERSION",
+    "AsyncTrustClient",
     "AuthorizedOperation",
     "CaptureCode",
     "CaptureError",
@@ -72,14 +89,31 @@ __all__ = [
     "QueueStats",
     "StructuredLog",
     "Surface",
+    "TrustAccountKind",
+    "TrustCheckpointInput",
+    "TrustCheckpointKind",
+    "TrustCheckpointOutcome",
     "TrustClient",
     "TrustClientConfigError",
+    "TrustDegradedReason",
+    "TrustGrant",
+    "TrustGrantOutcome",
+    "TrustGrantRevokedWebhook",
+    "TrustHeaders",
+    "TrustRequest",
+    "TrustSurface",
     "VerifiedIdentity",
     "create_trust_client",
+    "detect_cli_started_by",
     "effective_trust_action",
+    "extract_asgi_trust_request",
+    "extract_mcp_trust_request",
     "extract_trust_request",
+    "extract_wsgi_trust_request",
     "format_agent_trust_response",
+    "get_cli_machine_id",
     "incoming_request",
     "init",
+    "parse_trust_grant_revoked_webhook",
     "verify_trust_webhook",
 ]
