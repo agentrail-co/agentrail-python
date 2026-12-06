@@ -1,2 +1,2 @@
 # Copyright 2026 Agentrail. Licensed under the Apache License, Version 2.0.
-VERSION = "0.5.0"
+VERSION = "0.6.0"
