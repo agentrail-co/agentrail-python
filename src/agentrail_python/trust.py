@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
 import re
@@ -494,6 +495,10 @@ class _TrustState:
                 with self._lock:
                     self._flushing = False
 
+    def _still_queued(self, key: str, body: dict[str, Any]) -> bool:
+        with self._lock:
+            return self._pending.get(key) is body
+
     def _finish_replay(self, key: str, body: dict[str, Any]) -> None:
         with self._lock:
             if self._pending.get(key) is body:
@@ -607,7 +612,9 @@ class _TrustState:
             ip = input_ip
         body = _wire_fields(fields)
         for key in ("request", "behaviour", "provenance"):
-            if key in body:
+            if body.get(key) is None:
+                body.pop(key, None)
+            else:
                 body[key] = _wire_fields(body[key])
         url_authority = None
         if headers is not None or url is not None:
@@ -791,6 +798,10 @@ class TrustClient(_TrustState):
                 if not self._send_checkpoint(body, replay=True)["degraded"]:
                     self._finish_replay(key, body)
                     delivered += 1
+                elif self._still_queued(key, body):
+                    # A retryable failure: the service is still unavailable, so
+                    # stop rather than wait out a timeout for every entry.
+                    break
         return delivered
 
     def get_grant(
@@ -903,10 +914,35 @@ class AsyncTrustClient(_TrustState):
     async def _request(
         self, method: str, url: str, headers: dict[str, str], **kwargs: Any
     ) -> tuple[int, bytes, str | None]:
-        from anyio import fail_after
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            # Not asyncio (trio): a cancelled scope cancels again at the caller's
+            # next await, so a cancellation absorbed below is not lost.
+            return await self._stream_request(method, url, headers, **kwargs)
+        # asyncio delivers a cancellation once. httpcore bounds each read with an
+        # anyio cancel scope, which turns a cancellation landing on that deadline
+        # into ReadTimeout, and a timeout becomes a degraded result. The request
+        # runs in its own task so the caller's cancellation always raises here.
+        request = asyncio.ensure_future(self._stream_request(method, url, headers, **kwargs))
+        try:
+            return await asyncio.shield(request)
+        except asyncio.CancelledError:
+            request.cancel()
+            await asyncio.wait((request,))
+            if not request.cancelled():
+                # Retrieve the request's own outcome so asyncio does not log it:
+                # the caller's cancellation supersedes it and is re-raised.
+                request.exception()
+            raise
 
+    async def _stream_request(
+        self, method: str, url: str, headers: dict[str, str], **kwargs: Any
+    ) -> tuple[int, bytes, str | None]:
+        # No cancel scope here (see _request): httpx's per-operation timeout and
+        # the per-chunk deadline bound the call, as in TrustClient.
         deadline = time.monotonic() + self._timeout
-        with reporting(), fail_after(self._timeout):
+        with reporting():
             async with self._client.stream(
                 method,
                 url,
@@ -920,6 +956,7 @@ class AsyncTrustClient(_TrustState):
                     return response.status_code, b"", response.headers.get("etag")
                 _check_response_encoding(response.headers.get("content-encoding"))
                 body = bytearray()
+                _append_response(body, b"", deadline)
                 async for chunk in response.aiter_bytes():
                     _append_response(body, chunk, deadline)
                 _append_response(body, b"", deadline)
@@ -946,6 +983,10 @@ class AsyncTrustClient(_TrustState):
                 if not (await self._send_checkpoint(body, replay=True))["degraded"]:
                     self._finish_replay(key, body)
                     delivered += 1
+                elif self._still_queued(key, body):
+                    # A retryable failure: the service is still unavailable, so
+                    # stop rather than wait out a timeout for every entry.
+                    break
         return delivered
 
     async def get_grant(

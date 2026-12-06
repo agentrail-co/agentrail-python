@@ -70,9 +70,7 @@ async def confirm(order_id: str, user=Depends(current_user)):
     agentrail.identify(ar.VerifiedIdentity(kind="user", id=user.id))
 
     # A business step, with a stable name.
-    with agentrail.start_milestone(
-        "checkout.confirm", ar.MilestoneContext(surface="custom", kind="checkout.confirm")
-    ):
+    with agentrail.start_milestone("checkout.confirm", ar.MilestoneContext(surface="custom", kind="checkout.confirm")):
         ...
 ```
 
@@ -81,7 +79,7 @@ Other frameworks wrap the application once:
 ```python
 application = agentrail.asgi(get_asgi_application())  # Django (ASGI), Starlette, any ASGI app
 application = agentrail.wsgi(get_wsgi_application())  # Django (WSGI)
-app.wsgi_app = agentrail.wsgi(app.wsgi_app)            # Flask, any WSGI app
+app.wsgi_app = agentrail.wsgi(app.wsgi_app)  # Flask, any WSGI app
 ```
 
 ### Beside Sentry, Datadog or OpenTelemetry
@@ -146,9 +144,12 @@ Reading the direct peer address requires `trust_peer_address=True`. Enable
 rightmost X-Forwarded-For entry by default. Set `trusted_proxy_hops` to the
 number of trusted entries to skip from the right. Set
 `trust_cloudflare_header=True` only when a trusted Cloudflare edge overwrites
-that header and the origin accepts traffic only through that edge. Pass
-`ip=` for a client address resolved by your app.
-Values supplied in the checkpoint's `request` dictionary take precedence.
+that header and the origin accepts traffic only through that edge. It takes
+effect only with `trusted_proxy_headers=True`, and CF-Connecting-IP then wins
+over X-Forwarded-For. Values supplied in the checkpoint's `request`
+dictionary take precedence over facts read from the request. Pass `ip=` for a
+client address resolved by your app: it replaces the address from headers or
+the peer, and also any `ip` in the `request` dictionary.
 CLI requests can supply the starter and a hashed machine identifier using
 `detect_cli_started_by()` and `get_cli_machine_id(namespace="my-cli")`.
 The latter derives an ID from a private random seed stored under
@@ -163,7 +164,9 @@ unavailable service or malformed verdict allows the request to proceed and
 sets `outcome["degraded"]`. Pass `on_degraded(reason, error)` as a callback
 to receive diagnostics. Each call gets an idempotency key unless you provide
 one. Schedule `flush_pending_replays()` to retry timeouts, network errors,
-HTTP 408, 429, and 5xx responses while the process is running. The in-memory queue holds 256 checkpoints by default and
+HTTP 408, 429, and 5xx responses while the process is running. A flush stops
+at the first checkpoint that fails again in one of these ways and leaves it
+and the rest queued. The in-memory queue holds 256 checkpoints by default and
 drops the oldest entry when full. Queued payloads contain the checkpoint data
 you sent. Both clients use a 400 ms HTTP timeout by default, refuse redirects,
 and cap streamed response bodies at 256 KiB.

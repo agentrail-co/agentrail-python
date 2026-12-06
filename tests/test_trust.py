@@ -319,6 +319,56 @@ def test_snake_case_checkpoint_and_request_facts(surface):
     }
 
 
+# Fails if someone lets flush try every queued checkpoint during an outage: each
+# would wait out its own timeout.
+def test_replay_flush_stops_at_first_retryable_failure():
+    session = Mock(spec=requests.Session)
+    session.post.side_effect = requests.Timeout
+    client = ar.TrustClient("example", session=session)
+    for key in ("one", "two", "three"):
+        assert client.checkpoint({"idempotency_key": key})["degraded"]
+    assert client.flush_pending_replays() == 0
+    assert session.post.call_count == 4
+    session.post.side_effect = [_response(400), _response(200, json.dumps(_verdict()).encode()), requests.Timeout]
+    assert client.flush_pending_replays() == 1
+    assert [call.kwargs["json"]["idempotencyKey"] for call in session.post.call_args_list[4:]] == [
+        "one",
+        "two",
+        "three",
+    ]
+    assert list(client._pending) == ["three"]
+
+
+@pytest.mark.anyio
+async def test_async_replay_flush_stops_at_first_retryable_failure():
+    import httpx
+
+    seen = []
+
+    def handle(request):
+        seen.append(json.loads(request.content)["idempotencyKey"])
+        raise httpx.ConnectError("example")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as transport:
+        async with ar.AsyncTrustClient("example", client=transport) as client:
+            for key in ("one", "two"):
+                assert (await client.checkpoint({"idempotency_key": key}))["degraded"]
+            assert await client.flush_pending_replays() == 0
+    assert seen == ["one", "two", "one"]
+
+
+# Fails if someone normalizes an explicit None as a mapping.
+def test_checkpoint_treats_none_nested_fields_as_absent():
+    session = Mock(spec=requests.Session)
+    session.post.side_effect = [_response(200, json.dumps(_verdict()).encode()) for _ in range(2)]
+    client = ar.TrustClient("example", session=session)
+    payload = {"surface": "api", "checkpoint": "signup", "request": None, "behaviour": None, "provenance": None}
+    assert not client.checkpoint(payload)["degraded"]
+    assert not {"request", "behaviour", "provenance"} & set(session.post.call_args.kwargs["json"])
+    assert not client.checkpoint(payload, ip="192.0.2.1")["degraded"]
+    assert session.post.call_args.kwargs["json"]["request"] == {"ip": "192.0.2.1"}
+
+
 def test_replay_retains_timeout_request_and_caps_queue():
     session = Mock(spec=requests.Session)
     session.post.side_effect = requests.Timeout
@@ -573,22 +623,25 @@ def test_sync_oversize_stream_fails_open_and_closes_body():
     assert reasons == ["invalid_response"]
 
 
+# Fails if someone drops the per-chunk deadline check: MockTransport has no read
+# timeout, so only the total deadline ends a drip-fed body.
 @pytest.mark.anyio
 async def test_async_total_deadline_cancels_slow_stream():
     import anyio
     import httpx
 
-    class SlowStream(httpx.AsyncByteStream):
+    class DripStream(httpx.AsyncByteStream):
         closed = False
 
         async def __aiter__(self):
-            yield b"{"
-            await anyio.sleep_forever()
+            while True:
+                yield b" "
+                await anyio.sleep(0.002)
 
         async def aclose(self):
             self.closed = True
 
-    stream = SlowStream()
+    stream = DripStream()
     reasons = []
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _: httpx.Response(200, stream=stream))
@@ -596,13 +649,63 @@ async def test_async_total_deadline_cancels_slow_stream():
         async with ar.AsyncTrustClient(
             "example",
             client=transport,
-            timeout=0.01,
+            timeout=0.02,
             on_degraded=lambda reason, _error: reasons.append(reason),
         ) as client:
             with anyio.fail_after(1):
                 assert (await client.checkpoint({"surface": "api", "checkpoint": "signup"}))["degraded"]
     assert stream.closed
     assert reasons == ["timeout"]
+
+
+# Fails if someone lets a timeout handler absorb the caller's cancellation: with
+# "absorbed", the transport turns the cancel into ReadTimeout, as httpcore's
+# per-read cancel scope does when the cancel lands on its deadline.
+@pytest.mark.anyio
+@pytest.mark.parametrize("absorbed", [False, True], ids=["mid_flight", "racing_timeout"])
+@pytest.mark.parametrize("call", ["checkpoint", "get_grant"])
+async def test_async_cancellation_propagates(call, absorbed):
+    import asyncio
+
+    import httpx
+
+    started = asyncio.Event()
+
+    class StalledStream(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            yield b"{"
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if absorbed:
+                    raise httpx.ReadTimeout("example") from None
+                raise
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = StalledStream()
+    reasons = []
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, stream=stream))
+    ) as transport:
+        client = ar.AsyncTrustClient(
+            "example", client=transport, timeout=5, on_degraded=lambda reason, _error: reasons.append(reason)
+        )
+        if call == "checkpoint":
+            task = asyncio.ensure_future(client.checkpoint({"surface": "api", "checkpoint": "signup"}))
+        else:
+            task = asyncio.ensure_future(client.get_grant("account"))
+        await asyncio.wait_for(started.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert stream.closed
+    assert reasons == []
+    assert not client._pending
 
 
 def test_sync_stream_rejects_response_after_total_deadline(monkeypatch):
