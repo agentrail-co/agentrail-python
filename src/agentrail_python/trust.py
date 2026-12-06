@@ -19,6 +19,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 from uuid import uuid4
 
 import requests
+from urllib3.exceptions import HTTPError as UrllibHTTPError
+from urllib3.exceptions import ReadTimeoutError as UrllibReadTimeout
 
 from ._cli import read_cli_header
 from ._options import CaptureCode, CaptureError, http_endpoint, report_capture_error
@@ -26,6 +28,7 @@ from ._suppression import reporting
 from ._trust_validation import GRANT_STATES, non_empty, nullable_text, positive_int, timestamp, uuid_string
 from .trust_types import (
     TrustAccountKind,
+    TrustCheckpointInput,
     TrustCheckpointOutcome,
     TrustDegradedReason,
     TrustGrant,
@@ -38,6 +41,36 @@ if TYPE_CHECKING:
     import httpx
 
 DEFAULT_TRUST_ENDPOINT = "https://api.agentrail.co"
+_MAX_RESPONSE_BYTES = 256 * 1024
+
+
+class _InvalidResponse(ValueError):
+    """Response exceeded the supported size or used unexpected encoding."""
+
+
+def _append_response(body: bytearray, chunk: bytes, deadline: float) -> None:
+    if time.monotonic() >= deadline:
+        raise TimeoutError("Actor Trust request deadline exceeded")
+    if len(body) + len(chunk) > _MAX_RESPONSE_BYTES:
+        raise _InvalidResponse("Actor Trust response exceeded the size limit")
+    body.extend(chunk)
+
+
+def _check_response_encoding(encoding: str | None) -> None:
+    if encoding is not None and encoding.lower() != "identity":
+        raise _InvalidResponse("Expected an uncompressed Actor Trust response")
+
+
+def _preserve_bearer(request: requests.PreparedRequest) -> requests.PreparedRequest:
+    return request
+
+
+def _refuse_redirect(response: requests.Response, **_kwargs: Any) -> requests.Response:
+    # Requests otherwise drains redirect bodies even when allow_redirects is false.
+    if response.is_redirect:
+        response.headers.pop("Location", None)
+    return response
+
 
 _MODES = ("active", "shadow")
 _ACTIONS = (
@@ -176,12 +209,17 @@ def extract_trust_request(
     incoming_request: Any,
     *,
     trusted_proxy_headers: bool = False,
+    trusted_proxy_hops: int = 0,
+    trust_cloudflare_header: bool = False,
     trust_peer_address: bool = False,
     ip: str | None = None,
 ) -> dict[str, Any]:
     """Extract checkpoint fields from an ASGI scope, WSGI environ or framework request.
 
-    Client IP headers are read only when ``trusted_proxy_headers=True``. The TCP
+    Client IP headers are read only when ``trusted_proxy_headers=True``.
+    ``trusted_proxy_hops`` skips that many entries from the right of
+    X-Forwarded-For. Trust CF-Connecting-IP only when a trusted Cloudflare edge
+    overwrites it and direct traffic cannot reach the origin. The TCP
     peer address (``REMOTE_ADDR`` / ASGI ``client``) is read only when
     ``trust_peer_address=True`` (safe only when no reverse proxy sits in front
     of the app). Prefer passing an explicit ``ip`` resolved by your framework.
@@ -213,18 +251,23 @@ def extract_trust_request(
             names.append(name)
             value = raw_value.decode("latin-1") if isinstance(raw_value, bytes) else raw_value
             if isinstance(value, str):
-                if name == "x-agentrail-cli" and name in headers:
+                if name == "x-forwarded-for" and name in headers:
+                    headers[name] += "," + value
+                elif name == "x-agentrail-cli" and name in headers:
                     headers[name] = ""
                 else:
                     headers.setdefault(name, value)
     facts: dict[str, Any] = {}
     if names:
         facts["headerNames"] = names[:100]
-    forwarded = (
-        (headers.get("cf-connecting-ip"), headers.get("x-forwarded-for", "").split(",")[0], headers.get("x-real-ip"))
-        if trusted_proxy_headers
-        else ()
-    )
+    if type(trusted_proxy_hops) is not int or trusted_proxy_hops < 0:
+        raise ValueError("Expected trusted_proxy_hops to be a nonnegative integer")
+    forwarded: tuple[str | None, ...] = ()
+    if trusted_proxy_headers:
+        chain = headers.get("x-forwarded-for", "").split(",")
+        selected = chain[-1 - trusted_proxy_hops] if len(chain) > trusted_proxy_hops else None
+        cloudflare = (headers.get("cf-connecting-ip"),) if trust_cloudflare_header else ()
+        forwarded = (*cloudflare, selected)
     peer_candidates = (peer,) if trust_peer_address else ()
     for candidate in (ip,) if ip is not None else (*forwarded, *peer_candidates):
         address = _text(candidate, 64)
@@ -306,20 +349,19 @@ def _parse_grant(decoded: object, kind: TrustAccountKind) -> TrustGrant | None:
         return None
     body = cast(dict[str, object], decoded)
     clusters = body.get("evidenceClusterIds")
+    fields = {
+        "accountHash",
+        "accountKind",
+        "state",
+        "version",
+        "effectiveTier",
+        "reason",
+        "evidenceClusterIds",
+        "lastCheckpointId",
+        "createdAt",
+    }
     if not (
-        body.keys()
-        == {
-            "accountHash",
-            "accountKind",
-            "state",
-            "version",
-            "effectiveTier",
-            "reason",
-            "evidenceClusterIds",
-            "lastCheckpointId",
-            "createdAt",
-            "updatedAt",
-        }
+        fields <= body.keys()
         and non_empty(body["accountHash"])
         and body["accountKind"] == kind
         and body["state"] in GRANT_STATES
@@ -330,10 +372,9 @@ def _parse_grant(decoded: object, kind: TrustAccountKind) -> TrustGrant | None:
         and all(uuid_string(item) for item in cast(list[object], clusters))
         and (body["lastCheckpointId"] is None or uuid_string(body["lastCheckpointId"]))
         and timestamp(body["createdAt"])
-        and timestamp(body["updatedAt"])
     ):
         return None
-    return cast(TrustGrant, decoded)
+    return cast(TrustGrant, {field: body[field] for field in fields})
 
 
 class _TrustState:
@@ -344,6 +385,8 @@ class _TrustState:
         endpoint: str = DEFAULT_TRUST_ENDPOINT,
         timeout: float = 0.4,
         trusted_proxy_headers: bool = False,
+        trusted_proxy_hops: int = 0,
+        trust_cloudflare_header: bool = False,
         trust_peer_address: bool = False,
         on_error: Callable[[CaptureError], None] | None = None,
         on_degraded: Callable[[TrustDegradedReason, Exception], None] | None = None,
@@ -362,7 +405,12 @@ class _TrustState:
         self._timeout = timeout
         self._trusted_proxy_headers = trusted_proxy_headers
         self._trust_peer_address = trust_peer_address
-        if min(max_pending_replays, max_entries, cache_ttl) < 0:
+        self._trusted_proxy_hops = trusted_proxy_hops
+        self._trust_cloudflare_header = trust_cloudflare_header
+        for capacity in (max_pending_replays, max_entries, trusted_proxy_hops):
+            if type(capacity) is not int or capacity < 0:
+                raise TrustClientConfigError("Expected nonnegative integer replay, cache and proxy limits")
+        if cache_ttl < 0:
             raise TrustClientConfigError("Expected nonnegative replay and cache settings")
         self._grant_url = endpoint.rstrip("/") + "/v1/trust/grants"
         self._on_degraded = on_degraded
@@ -373,9 +421,10 @@ class _TrustState:
         self._pending: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._grants: OrderedDict[tuple[TrustAccountKind, str], _CachedGrant] = OrderedDict()
         self._flushing = False
+        self._grant_generation = 0
 
     def _headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self._secret_key}"}
+        return {"Authorization": f"Bearer {self._secret_key}", "Accept-Encoding": "identity"}
 
     def _notify(self, reason: TrustDegradedReason, error: Exception) -> None:
         if self._on_degraded is not None:
@@ -384,14 +433,23 @@ class _TrustState:
                     self._on_degraded(reason, error)
             except Exception:  # noqa: BLE001 - diagnostic callback can raise arbitrary application errors
                 # A diagnostic callback must not replace a fail-open result.
-                report_capture_error(self._on_error, CaptureError("trust_unavailable", "trust", 1))
+                pass
 
     def _checkpoint_failure(
-        self, body: dict[str, Any], replay: bool, reason: TrustDegradedReason, error: Exception
+        self,
+        body: dict[str, Any],
+        replay: bool,
+        reason: TrustDegradedReason,
+        error: Exception,
+        *,
+        retryable: bool = False,
     ) -> TrustCheckpointOutcome:
-        if not replay and self._max_pending_replays:
+        retryable = retryable or reason in ("network_error", "timeout")
+        key = cast(str, body["idempotencyKey"])
+        if replay and not retryable:
+            self._finish_replay(key, body)
+        if not replay and retryable and self._max_pending_replays:
             with self._lock:
-                key = cast(str, body["idempotencyKey"])
                 self._pending.setdefault(key, deepcopy(body))
                 if len(self._pending) > self._max_pending_replays:
                     self._pending.popitem(last=False)
@@ -403,9 +461,17 @@ class _TrustState:
     def _checkpoint_response(
         self, body: dict[str, Any], replay: bool, status: int, content: bytes
     ) -> TrustCheckpointOutcome:
+        if status in (401, 403) and replay:
+            self._finish_replay(cast(str, body["idempotencyKey"]), body)
         _checked_status(status)
         if status != 200:
-            return self._checkpoint_failure(body, replay, "http_error", ValueError(f"HTTP {status}"))
+            return self._checkpoint_failure(
+                body,
+                replay,
+                "http_error",
+                ValueError(f"HTTP {status}"),
+                retryable=status in (408, 429) or 500 <= status < 600,
+            )
         try:
             verdict = _parse_verdict(content)
         except (ValueError, RecursionError) as error:
@@ -433,12 +499,26 @@ class _TrustState:
             if self._pending.get(key) is body:
                 del self._pending[key]
 
-    def _cached_grant(self, key: tuple[TrustAccountKind, str]) -> _CachedGrant | None:
+    def invalidate_grant(self, account_id: str, *, account_kind: TrustAccountKind = "user") -> None:
+        """Evict the cached standing decision for one account."""
+        with self._lock:
+            self._grants.pop((account_kind, account_id), None)
+            self._grant_generation += 1
+
+    def invalidate_grant_by_hash(self, account_hash: str) -> None:
+        """Evict cached decisions named by a verified grant revocation webhook."""
+        with self._lock:
+            for key, entry in list(self._grants.items()):
+                if entry.grant is not None and entry.grant["accountHash"] == account_hash:
+                    del self._grants[key]
+            self._grant_generation += 1
+
+    def _cached_grant(self, key: tuple[TrustAccountKind, str]) -> tuple[_CachedGrant | None, int]:
         with self._lock:
             entry = self._grants.get(key)
             if entry is not None:
                 self._grants.move_to_end(key)
-            return entry
+            return entry, self._grant_generation
 
     def _grant_request(
         self, account_id: str, account_kind: TrustAccountKind, entry: _CachedGrant | None
@@ -467,6 +547,7 @@ class _TrustState:
         status: int,
         content: bytes,
         etag: str | None,
+        generation: int,
     ) -> TrustGrantOutcome:
         _checked_status(status)
         from_cache = status == 304 and entry is not None and entry.etag is not None
@@ -486,7 +567,7 @@ class _TrustState:
             return self._grant_failure(entry, "http_error", ValueError(f"HTTP {status}"))
         with self._lock:
             current = self._grants.get(key)
-            if current is entry or current is None:
+            if generation == self._grant_generation and (current is entry or current is None):
                 self._grants[key] = _CachedGrant(grant, etag, time.monotonic() + self._cache_ttl)
                 self._grants.move_to_end(key)
                 if len(self._grants) > self._max_entries:
@@ -495,10 +576,12 @@ class _TrustState:
 
     def _checkpoint_body(
         self,
-        payload: Mapping[str, Any],
+        payload: TrustCheckpointInput | Mapping[str, Any],
         *,
         incoming_request: Any = None,
         trusted_proxy_headers: bool | None = None,
+        trusted_proxy_hops: int | None = None,
+        trust_cloudflare_header: bool | None = None,
         trust_peer_address: bool | None = None,
         ip: str | None = None,
         mcp_protocol_version: str | None = None,
@@ -507,11 +590,17 @@ class _TrustState:
         cli_machine_id: str | None = None,
         self_test_token: str | None = None,
     ) -> dict[str, Any]:
-        fields = dict(payload)
+        fields = dict(cast(Mapping[str, Any], payload))
         headers = cast(TrustHeaders | None, fields.pop("incoming_headers", None))
         url = cast(str | None, fields.pop("incoming_url", None))
         input_ip = fields.pop("incoming_ip", None)
         input_proxy = fields.pop("trusted_proxy_headers", None)
+        input_hops = cast(int | None, fields.pop("trusted_proxy_hops", None))
+        input_cloudflare = cast(bool | None, fields.pop("trust_cloudflare_header", None))
+        if trusted_proxy_hops is None:
+            trusted_proxy_hops = self._trusted_proxy_hops if input_hops is None else input_hops
+        if trust_cloudflare_header is None:
+            trust_cloudflare_header = self._trust_cloudflare_header if input_cloudflare is None else input_cloudflare
         if trusted_proxy_headers is None:
             trusted_proxy_headers = input_proxy
         if ip is None:
@@ -540,6 +629,8 @@ class _TrustState:
                 trusted_proxy_headers=(
                     self._trusted_proxy_headers if trusted_proxy_headers is None else trusted_proxy_headers
                 ),
+                trusted_proxy_hops=trusted_proxy_hops,
+                trust_cloudflare_header=trust_cloudflare_header,
                 trust_peer_address=self._trust_peer_address if trust_peer_address is None else trust_peer_address,
                 ip=ip,
             )
@@ -579,6 +670,8 @@ class TrustClient(_TrustState):
         endpoint: str = DEFAULT_TRUST_ENDPOINT,
         timeout: float = 0.4,
         trusted_proxy_headers: bool = False,
+        trusted_proxy_hops: int = 0,
+        trust_cloudflare_header: bool = False,
         trust_peer_address: bool = False,
         on_error: Callable[[CaptureError], None] | None = None,
         on_degraded: Callable[[TrustDegradedReason, Exception], None] | None = None,
@@ -592,6 +685,8 @@ class TrustClient(_TrustState):
             endpoint=endpoint,
             timeout=timeout,
             trusted_proxy_headers=trusted_proxy_headers,
+            trusted_proxy_hops=trusted_proxy_hops,
+            trust_cloudflare_header=trust_cloudflare_header,
             trust_peer_address=trust_peer_address,
             on_error=on_error,
             on_degraded=on_degraded,
@@ -616,10 +711,12 @@ class TrustClient(_TrustState):
 
     def checkpoint(
         self,
-        payload: Mapping[str, Any],
+        payload: TrustCheckpointInput | Mapping[str, Any],
         *,
         incoming_request: Any = None,
         trusted_proxy_headers: bool | None = None,
+        trusted_proxy_hops: int | None = None,
+        trust_cloudflare_header: bool | None = None,
         trust_peer_address: bool | None = None,
         ip: str | None = None,
         mcp_protocol_version: str | None = None,
@@ -632,6 +729,8 @@ class TrustClient(_TrustState):
             payload,
             incoming_request=incoming_request,
             trusted_proxy_headers=trusted_proxy_headers,
+            trusted_proxy_hops=trusted_proxy_hops,
+            trust_cloudflare_header=trust_cloudflare_header,
             trust_peer_address=trust_peer_address,
             ip=ip,
             mcp_protocol_version=mcp_protocol_version,
@@ -642,21 +741,47 @@ class TrustClient(_TrustState):
         )
         return self._send_checkpoint(body, replay=False)
 
+    def _request(
+        self, send: Callable[..., requests.Response], url: str, headers: dict[str, str], **kwargs: Any
+    ) -> tuple[int, bytes, str | None]:
+        deadline = time.monotonic() + self._timeout
+        with (
+            reporting(),
+            send(
+                url,
+                headers=headers,
+                timeout=self._timeout,
+                allow_redirects=False,
+                stream=True,
+                auth=_preserve_bearer,
+                hooks={"response": _refuse_redirect},
+                **kwargs,
+            ) as response,
+        ):
+            if response.status_code != 200:
+                return response.status_code, b"", response.headers.get("etag")
+            _check_response_encoding(response.headers.get("content-encoding"))
+            body = bytearray()
+            # A buffered read1 returns after one underlying read, so a drip feed
+            # cannot keep resetting the per-read timeout without a deadline check.
+            read1 = getattr(response.raw, "read1", None)
+            chunks = iter(lambda: cast(bytes, read1(8192)), b"") if callable(read1) else response.iter_content(1)
+            _append_response(body, b"", deadline)
+            for chunk in chunks:
+                _append_response(body, chunk, deadline)
+            _append_response(body, b"", deadline)
+            return response.status_code, bytes(body), response.headers.get("etag")
+
     def _send_checkpoint(self, body: dict[str, Any], *, replay: bool) -> TrustCheckpointOutcome:
         try:
-            with reporting():
-                response = self._session.post(
-                    self._url,
-                    json=body,
-                    headers=self._headers(),
-                    timeout=self._timeout,
-                    allow_redirects=False,
-                )
-        except requests.Timeout as error:
+            status, content, _etag = self._request(self._session.post, self._url, self._headers(), json=body)
+        except (requests.Timeout, TimeoutError, UrllibReadTimeout) as error:
             return self._checkpoint_failure(body, replay, "timeout", error)
-        except requests.RequestException as error:
+        except (requests.RequestException, UrllibHTTPError) as error:
             return self._checkpoint_failure(body, replay, "network_error", error)
-        return self._checkpoint_response(body, replay, response.status_code, response.content)
+        except _InvalidResponse as error:
+            return self._checkpoint_failure(body, replay, "invalid_response", error)
+        return self._checkpoint_response(body, replay, status, content)
 
     def flush_pending_replays(self) -> int:
         """Retry each queued checkpoint once and return the number delivered."""
@@ -672,18 +797,19 @@ class TrustClient(_TrustState):
         self, account_id: str, *, account_kind: TrustAccountKind = "user", bypass_cache: bool = False
     ) -> TrustGrantOutcome:
         key = (account_kind, account_id)
-        entry = self._cached_grant(key)
+        entry, generation = self._cached_grant(key)
         if entry and not bypass_cache and entry.expires_at > time.monotonic():
             return {"grant": deepcopy(entry.grant), "from_cache": True, "degraded": False}
         url, headers = self._grant_request(account_id, account_kind, entry)
         try:
-            with reporting():
-                response = self._session.get(url, headers=headers, timeout=self._timeout, allow_redirects=False)
-        except requests.Timeout as error:
+            status, content, etag = self._request(self._session.get, url, headers)
+        except (requests.Timeout, TimeoutError, UrllibReadTimeout) as error:
             return self._grant_failure(entry, "timeout", error)
-        except requests.RequestException as error:
+        except (requests.RequestException, UrllibHTTPError) as error:
             return self._grant_failure(entry, "network_error", error)
-        return self._grant_response(key, entry, response.status_code, response.content, response.headers.get("etag"))
+        except _InvalidResponse as error:
+            return self._grant_failure(entry, "invalid_response", error)
+        return self._grant_response(key, entry, status, content, etag, generation)
 
 
 class AsyncTrustClient(_TrustState):
@@ -696,6 +822,8 @@ class AsyncTrustClient(_TrustState):
         endpoint: str = DEFAULT_TRUST_ENDPOINT,
         timeout: float = 0.4,
         trusted_proxy_headers: bool = False,
+        trusted_proxy_hops: int = 0,
+        trust_cloudflare_header: bool = False,
         trust_peer_address: bool = False,
         on_error: Callable[[CaptureError], None] | None = None,
         on_degraded: Callable[[TrustDegradedReason, Exception], None] | None = None,
@@ -704,13 +832,20 @@ class AsyncTrustClient(_TrustState):
         cache_ttl: float = 60.0,
         client: httpx.AsyncClient | None = None,
     ):
-        import httpx
+        try:
+            import httpx
+        except ModuleNotFoundError as error:
+            if error.name != "httpx":
+                raise
+            raise ImportError("AsyncTrustClient requires httpx: install agentrail-python[httpx]") from error
 
         super().__init__(
             secret_key,
             endpoint=endpoint,
             timeout=timeout,
             trusted_proxy_headers=trusted_proxy_headers,
+            trusted_proxy_hops=trusted_proxy_hops,
+            trust_cloudflare_header=trust_cloudflare_header,
             trust_peer_address=trust_peer_address,
             on_error=on_error,
             on_degraded=on_degraded,
@@ -735,10 +870,12 @@ class AsyncTrustClient(_TrustState):
 
     async def checkpoint(
         self,
-        payload: Mapping[str, Any],
+        payload: TrustCheckpointInput | Mapping[str, Any],
         *,
         incoming_request: Any = None,
         trusted_proxy_headers: bool | None = None,
+        trusted_proxy_hops: int | None = None,
+        trust_cloudflare_header: bool | None = None,
         trust_peer_address: bool | None = None,
         ip: str | None = None,
         mcp_protocol_version: str | None = None,
@@ -751,6 +888,8 @@ class AsyncTrustClient(_TrustState):
             payload,
             incoming_request=incoming_request,
             trusted_proxy_headers=trusted_proxy_headers,
+            trusted_proxy_hops=trusted_proxy_hops,
+            trust_cloudflare_header=trust_cloudflare_header,
             trust_peer_address=trust_peer_address,
             ip=ip,
             mcp_protocol_version=mcp_protocol_version,
@@ -761,24 +900,43 @@ class AsyncTrustClient(_TrustState):
         )
         return await self._send_checkpoint(body, replay=False)
 
+    async def _request(
+        self, method: str, url: str, headers: dict[str, str], **kwargs: Any
+    ) -> tuple[int, bytes, str | None]:
+        from anyio import fail_after
+
+        deadline = time.monotonic() + self._timeout
+        with reporting(), fail_after(self._timeout):
+            async with self._client.stream(
+                method,
+                url,
+                headers=headers,
+                timeout=self._timeout,
+                follow_redirects=False,
+                auth=None,
+                **kwargs,  # pyright: ignore[reportArgumentType] - disables client auth
+            ) as response:
+                if response.status_code != 200:
+                    return response.status_code, b"", response.headers.get("etag")
+                _check_response_encoding(response.headers.get("content-encoding"))
+                body = bytearray()
+                async for chunk in response.aiter_bytes():
+                    _append_response(body, chunk, deadline)
+                _append_response(body, b"", deadline)
+                return response.status_code, bytes(body), response.headers.get("etag")
+
     async def _send_checkpoint(self, body: dict[str, Any], *, replay: bool) -> TrustCheckpointOutcome:
         import httpx
 
         try:
-            with reporting():
-                response = await self._client.post(
-                    self._url,
-                    json=body,
-                    headers=self._headers(),
-                    timeout=self._timeout,
-                    follow_redirects=False,
-                    auth=None,  # pyright: ignore[reportArgumentType] - httpx accepts None to disable client auth
-                )
-        except httpx.TimeoutException as error:
+            status, content, _etag = await self._request("POST", self._url, self._headers(), json=body)
+        except (httpx.TimeoutException, TimeoutError) as error:
             return self._checkpoint_failure(body, replay, "timeout", error)
         except httpx.RequestError as error:
             return self._checkpoint_failure(body, replay, "network_error", error)
-        return self._checkpoint_response(body, replay, response.status_code, response.content)
+        except _InvalidResponse as error:
+            return self._checkpoint_failure(body, replay, "invalid_response", error)
+        return self._checkpoint_response(body, replay, status, content)
 
     async def flush_pending_replays(self) -> int:
         """Retry each queued checkpoint once and return the number delivered."""
@@ -796,24 +954,19 @@ class AsyncTrustClient(_TrustState):
         import httpx
 
         key = (account_kind, account_id)
-        entry = self._cached_grant(key)
+        entry, generation = self._cached_grant(key)
         if entry and not bypass_cache and entry.expires_at > time.monotonic():
             return {"grant": deepcopy(entry.grant), "from_cache": True, "degraded": False}
         url, headers = self._grant_request(account_id, account_kind, entry)
         try:
-            with reporting():
-                response = await self._client.get(
-                    url,
-                    headers=headers,
-                    timeout=self._timeout,
-                    follow_redirects=False,
-                    auth=None,  # pyright: ignore[reportArgumentType] - httpx accepts None to disable client auth
-                )
-        except httpx.TimeoutException as error:
+            status, content, etag = await self._request("GET", url, headers)
+        except (httpx.TimeoutException, TimeoutError) as error:
             return self._grant_failure(entry, "timeout", error)
         except httpx.RequestError as error:
             return self._grant_failure(entry, "network_error", error)
-        return self._grant_response(key, entry, response.status_code, response.content, response.headers.get("etag"))
+        except _InvalidResponse as error:
+            return self._grant_failure(entry, "invalid_response", error)
+        return self._grant_response(key, entry, status, content, etag, generation)
 
 
 create_trust_client = TrustClient

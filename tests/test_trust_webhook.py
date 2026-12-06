@@ -30,3 +30,8 @@ def test_revocation_authenticates_rotating_headers_and_exact_bytes():
     assert parse_trust_grant_revoked_webhook(raw) == event
     with pytest.raises(ValueError, match="Invalid Actor Trust"):
         parse_trust_grant_revoked_webhook(json.dumps({**event, "version": True}))
+
+
+def test_revocation_parser_rejects_excessive_nesting():
+    with pytest.raises(ValueError, match="nesting limits"):
+        parse_trust_grant_revoked_webhook(b"[" * 10000 + b"]" * 10000)

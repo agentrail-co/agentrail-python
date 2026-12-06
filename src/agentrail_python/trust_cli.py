@@ -1,11 +1,14 @@
 # Copyright 2026 Agentrail. Licensed under the Apache License, Version 2.0.
 """Opt-in CLI evidence for Actor Trust checkpoints."""
 
-import hashlib
+import hmac
 import os
 import sys
 from collections.abc import Mapping
-from uuid import getnode
+from contextlib import suppress
+from pathlib import Path
+from secrets import token_bytes
+from tempfile import NamedTemporaryFile
 
 from .trust_types import TrustCliStartedBy
 
@@ -17,9 +20,27 @@ def detect_cli_started_by(*, environ: Mapping[str, str] | None = None, is_tty: b
         return "agent"
     if env.get("CI", "").lower() not in ("", "0", "false", "no"):
         return "ci"
-    return "terminal" if (sys.stdin.isatty() if is_tty is None else is_tty) else "script"
+    return "terminal" if ((sys.stdin is not None and sys.stdin.isatty()) if is_tty is None else is_tty) else "script"
 
 
-def get_cli_machine_id(*, namespace: str = "agentrail") -> str:
-    """Return a hashed local machine identifier. Use a CLI-specific namespace."""
-    return hashlib.sha256(f"{namespace}:{getnode():012x}".encode()).hexdigest()
+def get_cli_machine_id(namespace: str = "agentrail") -> str:
+    """Derive a namespace-scoped ID from a private, persistent local seed."""
+    directory = Path.home() / ".agentrail"
+    seed_path = directory / "trust-machine-seed"
+    try:
+        seed = seed_path.read_bytes()
+    except FileNotFoundError:
+        directory.mkdir(mode=0o700, exist_ok=True)
+        with NamedTemporaryFile(dir=directory, delete=False) as temporary:
+            temporary.write(token_bytes(32))
+            temporary_path = Path(temporary.name)
+        try:
+            # Another CLI process may have initialized the seed first.
+            with suppress(FileExistsError):
+                seed_path.hardlink_to(temporary_path)
+        finally:
+            temporary_path.unlink()
+        seed = seed_path.read_bytes()
+    if len(seed) != 32:
+        raise ValueError("Invalid Agentrail CLI machine seed")
+    return hmac.digest(seed, namespace.encode(), "sha256").hex()

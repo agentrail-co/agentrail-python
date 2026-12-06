@@ -1,17 +1,27 @@
 # Copyright 2026 Agentrail. Licensed under the Apache License, Version 2.0.
 import hmac
+import io
 import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import requests
+from requests.adapters import BaseAdapter
 
 import agentrail_python as ar
 from agentrail_python import trust_webhook
 from agentrail_python._cli import cli_attributes
 from agentrail_python.mcp import mcp_trust_request
 from support import CONTRACT
+
+
+def _response(status, content=b"", headers=None):
+    response = requests.Response()
+    response.status_code = status
+    response.raw = io.BytesIO(content)
+    response.headers.update(headers or {})
+    return response
 
 
 def _verdict():
@@ -42,16 +52,20 @@ def test_checkpoint_validates_before_enforcing():
     client = ar.create_trust_client("ajk_" + "example", endpoint="https://example.com/", session=session)
 
     def check(body):
-        session.post.return_value = SimpleNamespace(status_code=200, content=json.dumps(body).encode())
+        session.post.return_value = _response(200, json.dumps(body).encode())
         return client.checkpoint({"surface": "api", "checkpoint": "signup"})
 
     assert check(verdict) == {**verdict, "degraded": False}
     assert session.post.call_args.args == ("https://example.com/v1/trust/checkpoints",)
+    session.post.return_value = _response(200, json.dumps(verdict).encode())
     client.checkpoint(
         {"surface": "api", "checkpoint": "signup", "request": {"userAgent": "explicit"}},
         incoming_request={"HTTP_USER_AGENT": "browser", "HTTP_X_AGENTRAIL_SELF_TEST": "test"},
     )
-    assert session.post.call_args.kwargs["headers"] == {"Authorization": "Bearer ajk_example"}
+    assert session.post.call_args.kwargs["headers"] == {
+        "Accept-Encoding": "identity",
+        "Authorization": "Bearer ajk_example",
+    }
     wire = session.post.call_args.kwargs["json"]
     assert wire.pop("idempotencyKey")
     assert wire == {
@@ -86,13 +100,12 @@ def test_checkpoint_distinguishes_bad_credentials_from_outages():
     reported = []
     client = ar.TrustClient("sk_example", on_error=reported.append, session=session)
     for status in (401, 403):
-        session.post.return_value.status_code = status
+        session.post.return_value = _response(status)
         with pytest.raises(ar.TrustClientConfigError) as caught:
             client.checkpoint({})
         assert caught.value.status == status
     for status in (500, 200):
-        session.post.return_value.status_code = status
-        session.post.return_value.content = b"{"
+        session.post.return_value = _response(status, b"{")
         assert client.checkpoint({})["degraded"]
     for error in (requests.Timeout(), requests.ConnectionError()):
         session.post.side_effect = error
@@ -135,7 +148,7 @@ def test_incoming_request_ignores_untrusted_addresses_and_empty_tokens():
         assert extracted["actorToken"] == "actor"
         assert "selfTestToken" not in extracted
         assert ar.extract_trust_request(scope, trust_peer_address=True)["request"]["ip"] == "192.0.2.3"
-        assert ar.incoming_request(scope, trusted_proxy_headers=True)["request"]["ip"] == "192.0.2.1"
+        assert ar.incoming_request(scope, trusted_proxy_headers=True)["request"]["ip"] == "192.0.2.2"
         assert ar.incoming_request(scope, ip="192.0.2.4")["request"]["ip"] == "192.0.2.4"
     assert ar.incoming_request({"QUERY_STRING": "agentrail_self_test=test"})["selfTestToken"] == "test"
     assert (
@@ -193,7 +206,7 @@ def test_cli_and_mcp_metadata_reach_checkpoints_only():
     facts = mcp_trust_request(Mock(request_context=ctx.request_context))
     assert facts == {"mcpProtocolVersion": "2026-07-28", "mcpCapabilities": ["experimental", "roots"]}
     session = Mock(spec=requests.Session)
-    session.post.return_value.status_code = 500
+    session.post.return_value = _response(500)
     ar.TrustClient("ajk_" + "example", session=session).checkpoint(
         {"surface": "mcp", "checkpoint": "mcp_connected"},
         mcp_protocol_version=facts["mcpProtocolVersion"],
@@ -218,7 +231,7 @@ def anyio_backend():
 
 
 @pytest.mark.anyio
-async def test_async_checkpoint_refuses_redirect_and_replays_same_key():
+async def test_async_checkpoint_refuses_redirect_without_replay():
     import httpx
 
     seen = []
@@ -235,15 +248,14 @@ async def test_async_checkpoint_refuses_redirect_and_replays_same_key():
             assert outcome["degraded"]
             assert await client.flush_pending_replays() == 0
 
-    assert len(seen) == 2
-    assert seen[0] == seen[1]
+    assert len(seen) == 1
     assert seen[0][1]["idempotencyKey"]
 
 
 @pytest.mark.parametrize("surface", ["browser", "edge", "api", "mcp", "cli", "connector"])
 def test_snake_case_checkpoint_and_request_facts(surface):
     session = Mock(spec=requests.Session)
-    session.post.return_value.status_code = 500
+    session.post.return_value = _response(500)
     client = ar.TrustClient("example", session=session, on_error=lambda _error: None)
     outcome = client.checkpoint(
         {
@@ -317,11 +329,11 @@ def test_replay_retains_timeout_request_and_caps_queue():
     for key in ("old", "new"):
         assert client.checkpoint({"idempotency_key": key})["degraded"]
     session.post.side_effect = None
-    session.post.return_value.status_code = 503
+    session.post.return_value = _response(503)
     assert client.flush_pending_replays() == 0
     assert session.post.call_count == 3
     assert session.post.call_args.kwargs["json"]["idempotencyKey"] == "new"
-    session.post.return_value.status_code = 403
+    session.post.return_value = _response(403)
     with pytest.raises(ar.TrustClientConfigError):
         client.flush_pending_replays()
     assert reasons == ["timeout", "timeout", "http_error"]
@@ -338,7 +350,6 @@ def _grant():
         evidenceClusterIds=[],
         lastCheckpointId=None,
         createdAt="2026-01-01T00:00:00.000Z",
-        updatedAt="2026-01-01T00:00:00.000Z",
     )
 
 
@@ -346,7 +357,7 @@ def test_sync_grant_etag_refresh_stale_and_missing():
     session = Mock(spec=requests.Session)
     grant = _grant()
     session.get.side_effect = [
-        SimpleNamespace(status_code=status, content=content, headers=headers)
+        _response(status, content, headers)
         for status, content, headers in [
             (200, json.dumps(grant).encode(), {"etag": '"etag"'}),
             (304, b"", {}),
@@ -419,7 +430,10 @@ def test_thin_request_adapters():
     }
 
 
-def test_cli_launch_context():
+def test_cli_launch_context(monkeypatch, tmp_path):
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setattr("sys.stdin", None)
+    assert ar.detect_cli_started_by(environ={}) == "script"
     assert ar.detect_cli_started_by(environ={"CI": "true", "CLAUDECODE": "1"}, is_tty=True) == "agent"
     assert ar.detect_cli_started_by(environ={"CI": "true"}, is_tty=True) == "ci"
     assert ar.detect_cli_started_by(environ={"CI": "false"}, is_tty=True) == "terminal"
@@ -454,10 +468,169 @@ async def test_async_checkpoint_delivers_queued_request_after_timeout():
 
 def test_grant_cache_evicts_least_recently_used_entry():
     session = Mock(spec=requests.Session)
-    session.get.return_value = SimpleNamespace(status_code=404, content=b"", headers={})
+    session.get.return_value = _response(404)
     client = ar.TrustClient("example", session=session, max_entries=2)
     for account_id in ("one", "two", "one", "three"):
         client.get_grant(account_id)
     assert client.get_grant("one")["from_cache"]
     assert not client.get_grant("two")["from_cache"]
     assert session.get.call_count == 4
+
+
+class _RecordingAdapter(BaseAdapter):
+    def __init__(self, statuses):
+        self.statuses = iter(statuses)
+        self.requests = []
+
+    def send(self, request, *args, **kwargs):
+        self.requests.append(request)
+        response = requests.Response()
+        response.status_code = next(self.statuses)
+        response.headers["Location"] = "https://elsewhere.example.com"
+        response.raw = io.BytesIO(b"")
+        response.request = request
+        return response
+
+    def close(self):
+        pass
+
+
+def test_sync_permanent_errors_do_not_replay_or_replace_bearer():
+    session = requests.Session()
+    session.auth = ("user", "pass")
+    adapter = _RecordingAdapter([400, 302, 404])
+    session.mount("https://", adapter)
+    with ar.TrustClient("example", session=session) as client:
+        assert client.checkpoint({"surface": "api", "checkpoint": "signup"})["degraded"]
+        assert client.flush_pending_replays() == 0
+        assert client.checkpoint({"surface": "api", "checkpoint": "signup"})["degraded"]
+        assert client.flush_pending_replays() == 0
+        assert client.get_grant("account")["grant"] is None
+    assert [request.headers["Authorization"] for request in adapter.requests] == ["Bearer example"] * 3
+    assert all(request.url.startswith("https://api.agentrail.co/") for request in adapter.requests)
+
+
+def test_replay_discards_request_after_permanent_refusal():
+    session = Mock(spec=requests.Session)
+    session.post.side_effect = [_response(status) for status in (429, 400)]
+    client = ar.TrustClient("example", session=session)
+    assert client.checkpoint({"surface": "api", "checkpoint": "signup"})["degraded"]
+    assert client.flush_pending_replays() == 0
+    assert client.flush_pending_replays() == 0
+    assert session.post.call_count == 2
+
+
+def test_grant_invalidates_by_id_and_hash():
+    session = Mock(spec=requests.Session)
+    session.get.side_effect = [_response(200, json.dumps(_grant()).encode()) for _ in range(4)]
+    client = ar.TrustClient("example", session=session)
+    client.get_grant("a", account_kind="org")
+    client.get_grant("b", account_kind="org")
+    client.invalidate_grant("a", account_kind="org")
+    assert not client.get_grant("a", account_kind="org")["from_cache"]
+    assert client.get_grant("b", account_kind="org")["from_cache"]
+    client.invalidate_grant_by_hash("example")
+    assert not client.get_grant("b", account_kind="org")["from_cache"]
+
+
+def test_proxy_hops_and_cloudflare_are_explicit():
+    scope = {
+        "headers": [
+            (b"x-forwarded-for", b"192.0.2.99, 192.0.2.1"),
+            (b"x-forwarded-for", b"192.0.2.2"),
+            (b"cf-connecting-ip", b"192.0.2.98"),
+        ]
+    }
+    assert ar.extract_asgi_trust_request(scope, trusted_proxy_headers=True)["request"]["ip"] == "192.0.2.2"
+    assert (
+        ar.extract_asgi_trust_request(
+            scope,
+            trusted_proxy_headers=True,
+            trusted_proxy_hops=1,
+        )["request"]["ip"]
+        == "192.0.2.1"
+    )
+    assert (
+        ar.extract_asgi_trust_request(
+            scope,
+            trusted_proxy_headers=True,
+            trust_cloudflare_header=True,
+        )["request"]["ip"]
+        == "192.0.2.98"
+    )
+    assert "ip" not in ar.extract_asgi_trust_request(scope, trust_cloudflare_header=True)["request"]
+
+
+def test_sync_oversize_stream_fails_open_and_closes_body():
+    session = Mock(spec=requests.Session)
+    response = _response(200, b"x" * (256 * 1024 + 1))
+    session.post.return_value = response
+    reasons = []
+    client = ar.TrustClient("example", session=session, on_degraded=lambda reason, _error: reasons.append(reason))
+    assert client.checkpoint({"surface": "api", "checkpoint": "signup"})["degraded"]
+    assert session.post.call_args.kwargs["stream"]
+    assert response.raw.closed
+    assert reasons == ["invalid_response"]
+
+
+@pytest.mark.anyio
+async def test_async_total_deadline_cancels_slow_stream():
+    import anyio
+    import httpx
+
+    class SlowStream(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            yield b"{"
+            await anyio.sleep_forever()
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = SlowStream()
+    reasons = []
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, stream=stream))
+    ) as transport:
+        async with ar.AsyncTrustClient(
+            "example",
+            client=transport,
+            timeout=0.01,
+            on_degraded=lambda reason, _error: reasons.append(reason),
+        ) as client:
+            with anyio.fail_after(1):
+                assert (await client.checkpoint({"surface": "api", "checkpoint": "signup"}))["degraded"]
+    assert stream.closed
+    assert reasons == ["timeout"]
+
+
+def test_sync_stream_rejects_response_after_total_deadline(monkeypatch):
+    session = Mock(spec=requests.Session)
+    session.post.return_value = _response(200, json.dumps(_verdict()).encode())
+    ticks = iter([0.0, 0.1, 0.5])
+    monkeypatch.setattr("agentrail_python.trust.time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    reasons = []
+    client = ar.TrustClient("example", session=session, on_degraded=lambda reason, _error: reasons.append(reason))
+    assert client.checkpoint({"surface": "api", "checkpoint": "signup"})["degraded"]
+    assert reasons == ["timeout"]
+
+
+def test_failed_degraded_hook_reports_once():
+    def fails(_reason, _error):
+        raise RuntimeError("example")
+
+    session = Mock(spec=requests.Session)
+    session.post.return_value = _response(503)
+    reported = []
+    client = ar.TrustClient("example", session=session, on_degraded=fails, on_error=reported.append)
+    assert client.checkpoint({"surface": "api", "checkpoint": "signup"})["degraded"]
+    assert len(reported) == 1
+
+
+def test_missing_httpx_has_actionable_error(monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "httpx", None)
+    with pytest.raises(ImportError, match=r"install agentrail-python\[httpx\]"):
+        ar.AsyncTrustClient("example")

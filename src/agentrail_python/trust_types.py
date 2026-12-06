@@ -14,7 +14,6 @@ TrustCheckpointKind = Literal[
     "credential_created",
     "oauth_client_registered",
     "account_joined",
-    "quota_grant",
 ]
 TrustAccountKind = Literal["user", "org"]
 TrustGrantState = Literal["provisional", "sandbox", "granted", "withheld", "revoked"]
@@ -126,6 +125,8 @@ class TrustCheckpointInput(_CheckpointRequired, total=False):
     incoming_url: str
     incoming_ip: str
     trusted_proxy_headers: bool
+    trusted_proxy_hops: int
+    trust_cloudflare_header: bool
     request: TrustRequest
     behaviour: TrustBehaviour
 
@@ -189,7 +190,6 @@ class TrustGrant(TypedDict):
     evidenceClusterIds: list[str]
     lastCheckpointId: str | None
     createdAt: str
-    updatedAt: str
 
 
 class TrustGrantOutcome(TypedDict):

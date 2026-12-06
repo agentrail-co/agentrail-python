@@ -54,7 +54,10 @@ def verify_trust_webhook(
 
 def parse_trust_grant_revoked_webhook(raw_body: bytes | str) -> TrustGrantRevokedWebhook:
     """Parse an authenticated body, raising ValueError for invalid payloads."""
-    decoded: object = json.loads(raw_body)
+    try:
+        decoded: object = json.loads(raw_body)
+    except RecursionError as error:
+        raise ValueError("Actor Trust webhook exceeds JSON nesting limits") from error
     if not isinstance(decoded, dict):
         raise ValueError("Expected an Actor Trust grant revocation object")
     body = cast(dict[str, object], decoded)
