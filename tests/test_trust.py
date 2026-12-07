@@ -737,3 +737,208 @@ def test_missing_httpx_has_actionable_error(monkeypatch):
     monkeypatch.setitem(sys.modules, "httpx", None)
     with pytest.raises(ImportError, match=r"install agentrail-python\[httpx\]"):
         ar.AsyncTrustClient("example")
+
+
+def test_grant_max_stale_ttl_validation():
+    for invalid in (-0.1, -1, float("nan"), True):
+        with pytest.raises(ar.TrustClientConfigError):
+            ar.TrustClient("example", max_stale_ttl=invalid)
+        with pytest.raises(ar.TrustClientConfigError):
+            ar.AsyncTrustClient("example", max_stale_ttl=invalid)
+
+
+# Fails if someone removes the staleness bound, stops updating confirmed_at on
+# 304, or returns stale grants on non-transient failures.
+def test_sync_grant_stale_fallback_bound_and_failure_classes(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr("agentrail_python.trust.time", SimpleNamespace(monotonic=lambda: clock[0]))
+    grant = _grant()
+    session = Mock(spec=requests.Session)
+    reasons = []
+    client = ar.TrustClient(
+        "example",
+        session=session,
+        cache_ttl=60.0,
+        max_stale_ttl=300.0,
+        on_degraded=lambda reason, _error: reasons.append(reason),
+    )
+
+    session.get.return_value = _response(200, json.dumps(grant).encode(), {"etag": '"v1"'})
+    assert client.get_grant("acct", account_kind="org") == dict(grant=grant, from_cache=False, degraded=False)
+
+    # Transient failures within max_stale_ttl return the cached grant as degraded.
+    clock[0] = 200.0
+    for outcome_effect in (
+        requests.Timeout("slow"),
+        requests.ConnectionError("down"),
+        _response(408),
+        _response(429),
+        _response(503),
+    ):
+        session.get.side_effect = [outcome_effect]
+        assert client.get_grant("acct", account_kind="org") == dict(grant=grant, from_cache=True, degraded=True)
+
+    # Non-transient failures never return a stale grant, even while fresh.
+    clock[0] = 200.0
+    for bad_response in (
+        _response(200, json.dumps({"accountHash": "wrong"}).encode()),
+        _response(200, b"{"),
+        _response(200, b"x" * (256 * 1024 + 1)),
+        _response(400),
+    ):
+        session.get.side_effect = [bad_response]
+        assert client.get_grant("acct", account_kind="org") == dict(grant=None, from_cache=False, degraded=True)
+
+    # A 304 revalidation refreshes confirmed_at and extends the stale window.
+    clock[0] = 250.0
+    session.get.side_effect = [_response(304)]
+    assert client.get_grant("acct", account_kind="org") == dict(grant=grant, from_cache=True, degraded=False)
+
+    # 400s after initial 200 (> 300s), but 150s after 304 (< 300s): still eligible.
+    clock[0] = 400.0
+    session.get.side_effect = [requests.Timeout("slow")]
+    assert client.get_grant("acct", account_kind="org") == dict(grant=grant, from_cache=True, degraded=True)
+
+    # At exact boundary (550 - 250 == 300): stale fallback expires.
+    clock[0] = 550.0
+    session.get.side_effect = [requests.Timeout("slow")]
+    assert client.get_grant("acct", account_kind="org") == dict(grant=None, from_cache=False, degraded=True)
+
+    assert reasons == [
+        "timeout",
+        "network_error",
+        "http_error",
+        "http_error",
+        "http_error",
+        "invalid_response",
+        "invalid_json",
+        "invalid_response",
+        "http_error",
+        "timeout",
+        "timeout",
+    ]
+
+
+# Fails if someone skips the generation check in _grant_failure: a revocation
+# webhook arriving mid-flight would still be overridden by the stale entry.
+def test_sync_grant_mid_flight_invalidation_suppresses_stale_fallback():
+    grant = _grant()
+    session = Mock(spec=requests.Session)
+    client = ar.TrustClient("example", session=session, cache_ttl=0.0, max_stale_ttl=300.0)
+
+    session.get.return_value = _response(200, json.dumps(grant).encode(), {"etag": '"v1"'})
+    assert client.get_grant("acct", account_kind="org") == dict(grant=grant, from_cache=False, degraded=False)
+
+    def revoke_and_fail(*_args, **_kwargs):
+        client.invalidate_grant_by_hash("example")
+        raise requests.Timeout("slow")
+
+    session.get.side_effect = revoke_and_fail
+    assert client.get_grant("acct", account_kind="org") == dict(grant=None, from_cache=False, degraded=True)
+
+
+# Fails if someone omits max_stale_ttl or failure-class checks in AsyncTrustClient.
+@pytest.mark.anyio
+async def test_async_grant_stale_fallback_bound_and_failure_classes(monkeypatch):
+    import httpx
+
+    clock = [0.0]
+    monkeypatch.setattr("agentrail_python.trust.time", SimpleNamespace(monotonic=lambda: clock[0]))
+    grant = _grant()
+    actions = iter(
+        [
+            lambda: httpx.Response(200, json=grant, headers={"ETag": '"v1"'}),
+            lambda: (_ for _ in ()).throw(httpx.ReadTimeout("slow")),
+            lambda: (_ for _ in ()).throw(httpx.ConnectError("down")),
+            lambda: httpx.Response(429),
+            lambda: httpx.Response(503),
+            lambda: httpx.Response(200, json={"accountHash": "wrong"}),
+            lambda: httpx.Response(200, content=b"{"),
+            lambda: httpx.Response(400),
+            lambda: httpx.Response(304),
+            lambda: (_ for _ in ()).throw(httpx.ReadTimeout("slow")),
+            lambda: (_ for _ in ()).throw(httpx.ReadTimeout("slow")),
+        ]
+    )
+
+    def handle(_request):
+        return next(actions)()
+
+    reasons = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as transport:
+        async with ar.AsyncTrustClient(
+            "example",
+            client=transport,
+            cache_ttl=60.0,
+            max_stale_ttl=300.0,
+            on_degraded=lambda reason, _error: reasons.append(reason),
+        ) as client:
+            assert await client.get_grant("acct", account_kind="org") == dict(
+                grant=grant, from_cache=False, degraded=False
+            )
+
+            clock[0] = 200.0
+            for _ in range(4):
+                assert await client.get_grant("acct", account_kind="org") == dict(
+                    grant=grant, from_cache=True, degraded=True
+                )
+
+            for _ in range(3):
+                assert await client.get_grant("acct", account_kind="org") == dict(
+                    grant=None, from_cache=False, degraded=True
+                )
+
+            clock[0] = 250.0
+            assert await client.get_grant("acct", account_kind="org") == dict(
+                grant=grant, from_cache=True, degraded=False
+            )
+
+            clock[0] = 400.0
+            assert await client.get_grant("acct", account_kind="org") == dict(
+                grant=grant, from_cache=True, degraded=True
+            )
+
+            clock[0] = 550.0
+            assert await client.get_grant("acct", account_kind="org") == dict(
+                grant=None, from_cache=False, degraded=True
+            )
+
+    assert reasons == [
+        "timeout",
+        "network_error",
+        "http_error",
+        "http_error",
+        "invalid_response",
+        "invalid_json",
+        "http_error",
+        "timeout",
+        "timeout",
+    ]
+
+
+# Fails if someone skips the generation check in AsyncTrustClient.get_grant.
+@pytest.mark.anyio
+async def test_async_grant_mid_flight_invalidation_suppresses_stale_fallback():
+    import httpx
+
+    grant = _grant()
+    calls = 0
+    client_ref: list[ar.AsyncTrustClient] = []
+
+    def handle(_request):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(200, json=grant, headers={"ETag": '"v1"'})
+        client_ref[0].invalidate_grant_by_hash("example")
+        raise httpx.ReadTimeout("slow")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as transport:
+        async with ar.AsyncTrustClient("example", client=transport, cache_ttl=0.0, max_stale_ttl=300.0) as client:
+            client_ref.append(client)
+            assert await client.get_grant("acct", account_kind="org") == dict(
+                grant=grant, from_cache=False, degraded=False
+            )
+            assert await client.get_grant("acct", account_kind="org") == dict(
+                grant=None, from_cache=False, degraded=True
+            )
