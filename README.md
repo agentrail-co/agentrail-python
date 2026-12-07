@@ -175,8 +175,10 @@ HTTP 401 and 403 raise `TrustClientConfigError` with the HTTP status.
 Use `get_grant(account_id, account_kind="org")` to check an account's standing
 grant. Fresh grants are cached for 60 seconds by default. Expired entries are
 revalidated with their ETag when available. Pass `bypass_cache=True` to
-revalidate immediately. During an outage, a cached result can come back with
-both `from_cache` and `degraded` set. An HTTP 404 produces `grant=None`.
+revalidate immediately. During a transient outage, a cached result confirmed
+within `max_stale_ttl` (300 seconds by default) can come back with both
+`from_cache` and `degraded` set; older entries and non-transient failures
+return `grant=None` with `degraded=True`. An HTTP 404 produces `grant=None`.
 Evict an entry by ID with `invalidate_grant()` or by hash with
 `invalidate_grant_by_hash()`, for example after verifying a revocation webhook.
 

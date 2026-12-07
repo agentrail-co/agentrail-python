@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import math
 import re
 import time
 from collections import OrderedDict
@@ -334,6 +335,7 @@ class _CachedGrant:
     grant: TrustGrant | None
     etag: str | None
     expires_at: float
+    confirmed_at: float
 
 
 def _wire_fields(fields: Mapping[str, Any]) -> dict[str, Any]:
@@ -394,6 +396,7 @@ class _TrustState:
         max_pending_replays: int = 256,
         max_entries: int = 1024,
         cache_ttl: float = 60.0,
+        max_stale_ttl: float = 300.0,
     ):
         trimmed_key = secret_key.strip()
         if not trimmed_key:
@@ -411,13 +414,15 @@ class _TrustState:
         for capacity in (max_pending_replays, max_entries, trusted_proxy_hops):
             if type(capacity) is not int or capacity < 0:
                 raise TrustClientConfigError("Expected nonnegative integer replay, cache and proxy limits")
-        if cache_ttl < 0:
-            raise TrustClientConfigError("Expected nonnegative replay and cache settings")
+        for ttl in (cache_ttl, max_stale_ttl):
+            if isinstance(ttl, bool) or math.isnan(ttl) or ttl < 0:
+                raise TrustClientConfigError("Expected nonnegative replay and cache settings")
         self._grant_url = endpoint.rstrip("/") + "/v1/trust/grants"
         self._on_degraded = on_degraded
         self._max_pending_replays = max_pending_replays
         self._max_entries = max_entries
         self._cache_ttl = cache_ttl
+        self._max_stale_ttl = max_stale_ttl
         self._lock = Lock()
         self._pending: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._grants: OrderedDict[tuple[TrustAccountKind, str], _CachedGrant] = OrderedDict()
@@ -540,10 +545,26 @@ class _TrustState:
         return url, headers
 
     def _grant_failure(
-        self, entry: _CachedGrant | None, reason: TrustDegradedReason, error: Exception
+        self,
+        key: tuple[TrustAccountKind, str],
+        entry: _CachedGrant | None,
+        generation: int,
+        reason: TrustDegradedReason,
+        error: Exception,
+        *,
+        retryable: bool = False,
     ) -> TrustGrantOutcome:
         self._notify(reason, error)
-        return {"grant": deepcopy(entry.grant) if entry else None, "from_cache": entry is not None, "degraded": True}
+        retryable = retryable or reason in ("network_error", "timeout")
+        if retryable and entry is not None:
+            with self._lock:
+                if (
+                    self._grant_generation == generation
+                    and self._grants.get(key) is entry
+                    and time.monotonic() - entry.confirmed_at < self._max_stale_ttl
+                ):
+                    return {"grant": deepcopy(entry.grant), "from_cache": True, "degraded": True}
+        return {"grant": None, "from_cache": False, "degraded": True}
 
     def _grant_response(
         self,
@@ -565,15 +586,25 @@ class _TrustState:
             try:
                 grant = _parse_grant(json.loads(content), key[0])
             except (ValueError, RecursionError) as error:
-                return self._grant_failure(entry, "invalid_json", error)
+                return self._grant_failure(key, entry, generation, "invalid_json", error)
             if grant is None:
-                return self._grant_failure(entry, "invalid_response", ValueError("Invalid trust grant"))
+                return self._grant_failure(
+                    key, entry, generation, "invalid_response", ValueError("Invalid trust grant")
+                )
         else:
-            return self._grant_failure(entry, "http_error", ValueError(f"HTTP {status}"))
+            return self._grant_failure(
+                key,
+                entry,
+                generation,
+                "http_error",
+                ValueError(f"HTTP {status}"),
+                retryable=status in (408, 429) or 500 <= status < 600,
+            )
         with self._lock:
             current = self._grants.get(key)
             if generation == self._grant_generation and (current is entry or current is None):
-                self._grants[key] = _CachedGrant(grant, etag, time.monotonic() + self._cache_ttl)
+                now = time.monotonic()
+                self._grants[key] = _CachedGrant(grant, etag, now + self._cache_ttl, now)
                 self._grants.move_to_end(key)
                 if len(self._grants) > self._max_entries:
                     self._grants.popitem(last=False)
@@ -685,6 +716,7 @@ class TrustClient(_TrustState):
         max_pending_replays: int = 256,
         max_entries: int = 1024,
         cache_ttl: float = 60.0,
+        max_stale_ttl: float = 300.0,
         session: requests.Session | None = None,
     ):
         super().__init__(
@@ -700,6 +732,7 @@ class TrustClient(_TrustState):
             max_pending_replays=max_pending_replays,
             max_entries=max_entries,
             cache_ttl=cache_ttl,
+            max_stale_ttl=max_stale_ttl,
         )
         self._owns_session = session is None
         self._session = session if session is not None else requests.Session()
@@ -815,11 +848,11 @@ class TrustClient(_TrustState):
         try:
             status, content, etag = self._request(self._session.get, url, headers)
         except (requests.Timeout, TimeoutError, UrllibReadTimeout) as error:
-            return self._grant_failure(entry, "timeout", error)
+            return self._grant_failure(key, entry, generation, "timeout", error)
         except (requests.RequestException, UrllibHTTPError) as error:
-            return self._grant_failure(entry, "network_error", error)
+            return self._grant_failure(key, entry, generation, "network_error", error)
         except _InvalidResponse as error:
-            return self._grant_failure(entry, "invalid_response", error)
+            return self._grant_failure(key, entry, generation, "invalid_response", error)
         return self._grant_response(key, entry, status, content, etag, generation)
 
 
@@ -841,6 +874,7 @@ class AsyncTrustClient(_TrustState):
         max_pending_replays: int = 256,
         max_entries: int = 1024,
         cache_ttl: float = 60.0,
+        max_stale_ttl: float = 300.0,
         client: httpx.AsyncClient | None = None,
     ):
         try:
@@ -863,6 +897,7 @@ class AsyncTrustClient(_TrustState):
             max_pending_replays=max_pending_replays,
             max_entries=max_entries,
             cache_ttl=cache_ttl,
+            max_stale_ttl=max_stale_ttl,
         )
         self._owns_client = client is None
         self._client = client if client is not None else httpx.AsyncClient()
@@ -1002,11 +1037,11 @@ class AsyncTrustClient(_TrustState):
         try:
             status, content, etag = await self._request("GET", url, headers)
         except (httpx.TimeoutException, TimeoutError) as error:
-            return self._grant_failure(entry, "timeout", error)
+            return self._grant_failure(key, entry, generation, "timeout", error)
         except httpx.RequestError as error:
-            return self._grant_failure(entry, "network_error", error)
+            return self._grant_failure(key, entry, generation, "network_error", error)
         except _InvalidResponse as error:
-            return self._grant_failure(entry, "invalid_response", error)
+            return self._grant_failure(key, entry, generation, "invalid_response", error)
         return self._grant_response(key, entry, status, content, etag, generation)
 
 
