@@ -711,7 +711,7 @@ async def test_async_cancellation_propagates(call, absorbed):
 def test_sync_stream_rejects_response_after_total_deadline(monkeypatch):
     session = Mock(spec=requests.Session)
     session.post.return_value = _response(200, json.dumps(_verdict()).encode())
-    ticks = iter([0.0, 0.1, 0.5])
+    ticks = iter([0.0, 0.1, 1.1])
     monkeypatch.setattr("agentrail_python.trust.time", SimpleNamespace(monotonic=lambda: next(ticks)))
     reasons = []
     client = ar.TrustClient("example", session=session, on_degraded=lambda reason, _error: reasons.append(reason))
