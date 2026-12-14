@@ -3,13 +3,13 @@
 Public Python package `agentrail-python` (import `agentrail_python`) for backend
 journey evidence. Reference behaviour lives in `agentrail-co/agentrail-js`
 `packages/node`; `agentrail-co/agentrail-go` is the closest structural port. The
-collector schema belongs to Argus.
+collector schema belongs to Agentrail.
 
 - Read the implementation and README before changing behaviour.
 - Run `uv run ruff format --check src tests integration scripts`,
   `uv run ruff check src tests integration scripts`, `uv run pyright`,
   `uv run pytest` and `scripts/check-consumer.sh` before reporting completion.
-  Run `integration/run.sh` against an Argus checkout for any wire change.
+  Run `integration/run.sh` against an Agentrail checkout for any wire change.
 - Wire output stays byte-compatible with Node and Go: attribute names and
   values, hash formats, the handoff payload and the operation hash. The vectors
   in `testdata/` are copied, never edited here (`testdata/README.md`).
