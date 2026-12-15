@@ -1,10 +1,10 @@
-# Real Argus receiver gate
+# Real Agentrail receiver gate
 
-Run from this checkout with uv, Docker, and an Argus checkout with its pinned
+Run from this checkout with uv, Docker, and an Agentrail checkout with its pinned
 Node 24 and pnpm dependencies installed:
 
 ```sh
-ARGUS_DIR=/absolute/path/to/argus ./integration/run.sh
+AGENTRAIL_DIR=/absolute/path/to/agentrail ./integration/run.sh
 ```
 
 `capture.py` uses the public package: a Starlette app behind the ASGI
@@ -15,9 +15,9 @@ keeps the exact OTLP protobuf bytes. There are no provider calls, real
 identities or production credentials; the collector token and hash key are
 synthetic.
 
-The runner copies `argus-receiver.integration.test.ts` into a uniquely named
-temporary Argus API test, then runs `pnpm --filter @argus/api test:file`.
-Argus's Testcontainers fixture makes a real PostgreSQL server and a migrated
+The runner copies the receiver test into a uniquely named
+temporary Agentrail API test, then runs `pnpm --filter @agentrail/api test:file`.
+Agentrail's Testcontainers fixture makes a real PostgreSQL server and a migrated
 database. The test creates a backend (`node`) journey source through the public
 API, sends the captured bytes logs first and trace batches reversed, then
 repeats every delivery unchanged. Fresh reads check that:
@@ -36,9 +36,8 @@ test is the Go SDK's gate with the component, names and keys changed.
 
 ## Evidence
 
-Against Argus `847475c903e803f1b52aa2f00e16eb7d6d6dec68`
-(`feat/python-sdk-recognition`, which adds `agentrail-python` to the receiver's
-backend SDKs), the gate passed: one test file, one test. With that one line
+Against the Agentrail receiver with `agentrail-python` backend SDK recognition,
+the gate passed: one test file, one test. With that one line
 removed (the receiver as on `main` before it), the gate failed: "Python server
 entry and explicit milestone must both be admitted", because only the HTTP
 entry was admitted. Deploy the receiver change before customers install the

@@ -13,7 +13,7 @@ uv run ruff check src tests integration scripts
 uv run pyright
 uv run pytest
 scripts/check-consumer.sh                       # the built wheel, FastAPI and Flask, in a fresh venv
-ARGUS_DIR=/path/to/argus integration/run.sh     # the real collector, with Docker
+AGENTRAIL_DIR=/path/to/agentrail integration/run.sh  # the real collector, with Docker
 ```
 
 CI runs the first five on Python 3.10, 3.11, 3.12 and 3.13
