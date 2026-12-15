@@ -31,6 +31,8 @@ example as `AGENTRAIL_SECRET` and `AGENTRAIL_HASH_KEY`.
 
 ## Quick start
 
+> **Using a coding agent?** Run `npx agentrail-skills@latest` (from [agentrail-skills](https://github.com/agentrail-co/agentrail-skills)) and tell Claude Code, Codex, Cursor, or Antigravity **"Set up Agentrail"** to wire up `agentrail-python` automatically.
+
 ```python
 import os
 from contextlib import asynccontextmanager
