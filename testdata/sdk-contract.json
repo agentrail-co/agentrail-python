@@ -2,10 +2,10 @@
   "notes": [
     "Performance evidence requires source-granted operation permissions and an explicit operation hash/key ID. A resend cannot add or change evidence; the first authenticated producer is retained. Plugin calls without an operation reference remain unassigned. Unknown package releases are never replaced by the latest package.",
     "Location is an annotation: a resent event retains its first stored actor.location even when a later lookup differs. Other event facts must match.",
-    "What the Argus collector takes and how its engine reads a marker. Written by apps/api/test/sdk-contract.test.ts in argus.",
+    "What the Agentrail collector accepts and how it reads a marker.",
     "ingestRequest is the body of POST /ingest/events; browserCall is the body of POST /ingest/browser; browserPayloadCall is the body of POST /ingest/browser/payloads?key=<the public key of a browser source>, one WebMCP tool run with the content its page captured, sent as JSON text while the page is open. The key is in the query, never the body, and is checked before the body is read; a call is at most 1 MiB, and a payload is truncated only when the call cannot fit otherwise, its truncated flag set.",
     "A WebMCP tool run (kind agent.tool.executed) carries webmcp: the tool name (null where it does not match http.tool's pattern), how it ended (answered, threw, or is_error for a result that said it failed), and the JSON size of its arguments and result. Never their content, except in browserPayloadCall.",
-    "The schemas are what the collector stores. It does not refuse a call for a field they do not name: it removes the field, stores none of it and counts it on the call. Anything else they do not allow, a new value of a field they name included, refuses the call.",
+    "The collector removes and counts unknown fields and refuses invalid values for recognized fields. During Phase 1, POST /ingest/events and POST /ingest/browser reject actor.model with HTTP 400, including when its value is null. The SDK schemas omit actor.model.",
     "The collector also refuses what these schemas cannot say: an event timed more than 30 days before its call arrives, or more than a day after; an event carrying a hashed address, principal or registration in a call whose component names no hashKeyId; a fingerprint naming more than 64 components, or with a component nested more than 32 levels deep; and a string or field name anywhere in a body holding a NUL (U+0000) or half a surrogate pair.",
     "markers.parsed is the engine reading each raw value as an agent sent it back: case ignored, \"-\" dropped, I and L read as 1 and O as 0."
   ],
@@ -235,6 +235,23 @@
                         {
                           "type": "string",
                           "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "source": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "enum": [
+                            "cookie",
+                            "ephemeral",
+                            "mcp",
+                            "cli",
+                            "consent"
+                          ]
                         },
                         {
                           "type": "null"
@@ -4741,7 +4758,7 @@
       "payloads": "request.payload (the request params) and response.payload (the result, or the error object) are sent only when the application turns payload capture on, which needs a redact hook, as JSON text after it; a hook that drops the payload sends neither, and one that fails or returns what is not JSON is the loss code payload_redact_failed. A request with no answer (a notification, a cancelled request) still sends its request payload. No length of ours bounds them, except that a span's two payloads together are cut to limits.mcpPayloadBytes (UTF-8, on a character boundary), the longer first, with its truncated flag set, so one span always fits an export. An SDK holds at most 64 MiB of payload text per queue (loss code payload_budget). The collector keeps them only for a source whose Admin turned payload capture on."
     },
     "mcpRequestFacts": {
-      "source": "The header names, their order, Accept and Accept-Encoding of the two MCP clients the lab measured on 2026-11-04 (packages/journey-linkage/src/features/harness.ts, its two rows): Claude Code 2.1.318 on 620 of 620 MCP POSTs and Codex 0.166.0 on 557 of 557. Values other than those three, the bodies and the host are stand-ins. The Codex request also carries x-forwarded-for, as a load balancer appends it, which no reader takes as the caller's.",
+      "source": "The header names, their order, Accept and Accept-Encoding of the two MCP clients the lab measured on 2026-11-04: Claude Code 2.1.318 on 620 of 620 MCP POSTs and Codex 0.166.0 on 557 of 557. Values other than those three, the bodies and the host are stand-ins. The Codex request also carries x-forwarded-for, as a load balancer appends it, which no reader takes as the caller's.",
       "requests": [
         {
           "name": "claude-code-2.1.318-tools-call",
@@ -5232,6 +5249,119 @@
           "valid": false,
           "reason": "check"
         }
+      }
+    ]
+  },
+  "webBotAuth": {
+    "notes": [
+      "Recognized signers identify operators for attribution. SDKs may fetch only default signer directories without opt-in. Canary verification requires opt-in and matches exact hosts only, keeping fetchers separate from crawlers on shared domains."
+    ],
+    "defaultSigners": [
+      "chatgpt.com",
+      "openai.com",
+      "google.com",
+      "anthropic.com",
+      "claude.ai",
+      "perplexity.ai"
+    ],
+    "canarySigners": [
+      "muse.ai",
+      "api.manus.im",
+      "cursorusercontent.com",
+      "shap-user.parallel.ai",
+      "exauser.crawler.exa.ai",
+      "exauser-images.crawler.exa.ai"
+    ],
+    "recognizedSigners": [
+      {
+        "host": "chatgpt.com",
+        "name": "ChatGPT",
+        "operator": "OpenAI",
+        "type": "assistant"
+      },
+      {
+        "host": "openai.com",
+        "name": "ChatGPT",
+        "operator": "OpenAI",
+        "type": "assistant"
+      },
+      {
+        "host": "anthropic.com",
+        "name": "Claude",
+        "operator": "Anthropic",
+        "type": "assistant"
+      },
+      {
+        "host": "claude.ai",
+        "name": "Claude",
+        "operator": "Anthropic",
+        "type": "assistant"
+      },
+      {
+        "host": "claude.com",
+        "name": "Claude",
+        "operator": "Anthropic",
+        "type": "assistant"
+      },
+      {
+        "host": "perplexity.ai",
+        "name": "Perplexity",
+        "operator": "Perplexity",
+        "type": "fetcher"
+      },
+      {
+        "host": "google.com",
+        "name": "Google",
+        "operator": "Google",
+        "type": "assistant"
+      },
+      {
+        "host": "bot.goog",
+        "name": "Google Agent",
+        "operator": "Google",
+        "type": "harness"
+      },
+      {
+        "host": "muse.ai",
+        "exact": true,
+        "name": "Muse",
+        "operator": "Meta",
+        "type": "harness"
+      },
+      {
+        "host": "api.manus.im",
+        "exact": true,
+        "name": "Manus",
+        "operator": "Manus",
+        "type": "harness"
+      },
+      {
+        "host": "cursorusercontent.com",
+        "exact": true,
+        "name": "Cursor",
+        "operator": "Anysphere",
+        "type": "harness"
+      },
+      {
+        "host": "shap-user.parallel.ai",
+        "exact": true,
+        "name": "Parallel",
+        "operator": "Parallel Web Systems",
+        "type": "fetcher"
+      },
+      {
+        "host": "exauser.crawler.exa.ai",
+        "exact": true,
+        "name": "Exa",
+        "operator": "Exa",
+        "type": "fetcher"
+      },
+      {
+        "host": "exauser-images.crawler.exa.ai",
+        "exact": true,
+        "name": "Exa",
+        "operator": "Exa",
+        "type": "fetcher"
       }
     ]
   }
