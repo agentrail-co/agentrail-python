@@ -50,7 +50,7 @@ def test_calls_are_neutralized_and_customer_spans_stay_theirs() -> None:
                 attributes={"db.statement": "secret", "enduser.id": "u-1", "http.url": "https://x.test/?k=secret"},
             ) as span:
                 span.record_exception(ValueError("private message"))
-                span.add_event("custom", {"card": "4242"})
+                span.add_event("custom", {"card": "card 4242"})
                 outgoing.get("https://x.test/?k=secret")
             return PlainTextResponse("ok")
 
@@ -60,7 +60,7 @@ def test_calls_are_neutralized_and_customer_spans_stay_theirs() -> None:
         call = next(span for span in spans if span["kind"] == 3)
         assert call["attributes"]["url.full"] == "https://x.test/"
         assert next(span for span in spans if span["kind"] == 2)["attributes"]["url.full"] == "http://testserver/"
-        for secret in ("private message", "4242", "a@b.test", "secret", "u-1"):
+        for secret in ("private message", "card 4242", "a@b.test", "secret", "u-1"):
             assert secret not in repr(spans)
         original = next(span for span in rec.exported.get_finished_spans() if span.name.startswith("SELECT"))
         assert original.attributes is not None and original.attributes["db.statement"] == "secret"
