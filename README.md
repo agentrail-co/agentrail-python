@@ -170,7 +170,7 @@ HTTP 408, 429, and 5xx responses while the process is running. A flush stops
 at the first checkpoint that fails again in one of these ways and leaves it
 and the rest queued. The in-memory queue holds 256 checkpoints by default and
 drops the oldest entry when full. Queued payloads contain the checkpoint data
-you sent. Both clients use a 400 ms HTTP timeout by default, refuse redirects,
+you sent. Both clients use a 1 second HTTP timeout by default, refuse redirects,
 and cap streamed response bodies at 256 KiB.
 HTTP 401 and 403 raise `TrustClientConfigError` with the HTTP status.
 
