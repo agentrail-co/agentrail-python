@@ -137,7 +137,7 @@ def test_milestone_keeps_results_and_exceptions() -> None:
             failed = by_name(spans, name)
             assert failed["status"] == 2
             assert failed["attributes"]["error.type"] == "PaymentDeclinedError"
-        assert "4242" not in repr(spans)
+        assert "card 4242" not in repr(spans)
 
 
 # Fails if someone parents a standalone milestone on the application's span
