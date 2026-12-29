@@ -21,7 +21,8 @@ Requires **Python 3.10 or later**.
 pip install agentrail-python
 ```
 
-Add `[httpx]`, `[requests]` or `[mcp]` for those integrations, for example
+Add `[httpx]`, `[requests]` or `[mcp]` for those integrations, and `[gateway]`
+to check calls from an Agent Gateway, for example
 `pip install "agentrail-python[httpx,mcp]"`.
 
 In Agentrail, open **Journeys**, select **Set up** and choose **Your servers**.
@@ -243,6 +244,70 @@ character boundary, the longer first (both, when each passes half), and each
 cut side is flagged. A multi-round-trip `requestState` is never sent. A request the MCP SDK refuses before its
 middleware runs (a malformed body, a wrong header, an unknown session) is no
 MCP step; behind `agentrail.asgi` it is still recorded as its HTTP request.
+
+### Calls from an Agent Gateway
+
+An Agent Gateway in front of your server signs the calls it passes on for a
+signed-in customer's agent. `agentrail_python.gateway` checks that signature
+offline and carries the caller on to your other services. It needs no `init`
+and no hash key. Install `agentrail-python[gateway]`.
+
+```python
+from agentrail_python import gateway
+
+# Once: it holds the gateway's public keys, and is thread-safe.
+verifier = gateway.GatewayVerifier(
+    issuer="https://acme.agents.example.com",  # your gateway's address
+    audience="https://api.example.com",  # this server's own, without a path
+)
+
+
+@app.get("/orders")
+def orders(request: Request):
+    try:
+        claims = verifier.verify(request.headers)
+    except gateway.GatewayVerificationError as error:
+        raise HTTPException(401) from error
+    if claims is None:  # no assertion: your own authentication decides
+        raise HTTPException(401)
+    with gateway.attached(gateway.read(request.headers, verified_claims=claims)):
+        requests.post("https://stock.internal/reserve", headers=gateway.outbound_headers())
+        return load_orders(claims.user_id)
+```
+
+- **Decide by `claims` alone.** `read(...)` also tells you what the unsigned
+  `ar.*` baggage says. `call.proven` is true only when the claims back it;
+  otherwise `call.caller` is for logs. `call.mismatch` says that a proven call
+  also carried other `ar.*` values, which are dropped.
+- **Your own bearer tokens.** Without the gateway's own header, `verify` reads
+  `Authorization: Bearer`, but only a token whose type is the gateway's,
+  `gw+jwt`. For any other it returns `None`, and your own check decides. When
+  it raises, always refuse the call.
+- **Keys.** They come from your gateway's address, are held for up to five
+  minutes, and are never looked up from a token. When they cannot be read,
+  calls are refused with `error.reason == "jwks"`.
+- **Coroutines.** `verify` blocks while it reads the keys: in an `async`
+  handler, use `await asyncio.to_thread(verifier.verify, request.headers)`.
+- **Traces.** `attached` puts the call's parent, baggage and caller in
+  OpenTelemetry's context for the block, asyncio tasks included. That works
+  with no OpenTelemetry SDK set up, and one that is continues the same trace.
+- **Outgoing calls.** `outbound_headers()` holds `traceparent`, `tracestate`
+  and `baggage`, with the customer's and agent's ids of a proven call only, and
+  never a token. Send them to your own services, not to others'.
+
+An MCP message carries its own trace in `params._meta`. Pass it to `read`, and
+send `outbound_meta()` as the `_meta` of messages of your own:
+
+```python
+@server.tool()
+async def read_order(order_id: str, ctx: Context) -> str:
+    headers, params = ctx.headers or {}, ctx.request_context.params or {}
+    claims = await asyncio.to_thread(verifier.verify, headers)
+    with gateway.attached(gateway.read(headers, params.get("_meta"), claims)):
+        ...
+```
+
+### Calls from a customer's CLI
 
 When a customer's CLI uses [`agentrail-cli-sdk`](https://www.npmjs.com/package/agentrail-cli-sdk),
 its requests say which command an agent ran, in which run and session. The
