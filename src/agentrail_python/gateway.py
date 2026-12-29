@@ -22,6 +22,7 @@ signature needs PyJWT: ``pip install "agentrail-python[gateway]"``.
 
 from __future__ import annotations
 
+import base64
 import importlib
 import json
 import math
@@ -31,7 +32,7 @@ from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import Lock
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 from urllib.parse import unquote, unquote_plus
 
 from opentelemetry import baggage as otel_baggage
@@ -41,9 +42,9 @@ from opentelemetry.baggage.propagation import W3CBaggagePropagator
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 from ._handoff import format_traceparent, parse_traceparent
-from ._options import ConfigurationError, http_endpoint
+from ._options import ConfigurationError, http_endpoint, origin_of
 from ._suppression import reporting
-from ._text import well_formed
+from ._text import valid_text
 
 if TYPE_CHECKING:
     import requests
@@ -58,6 +59,7 @@ GatewayHeaders = Mapping[str, str | Sequence[str]] | Iterable[tuple[str | bytes,
 
 _ALGORITHM = "ES256"
 _JWS_TYPE = "gw+jwt"
+_SIGNATURE_BYTES = 64
 _MAX_TOKEN_BYTES = 16 * 1024
 _MAX_JWKS_BYTES = 64 * 1024
 # What a key set's own Cache-Control may ask for.
@@ -68,10 +70,9 @@ _RETRY_SECONDS = 1.0
 _MAX_CONTEXT_BYTES = 8192
 _MAX_BAGGAGE_MEMBERS = 64
 
-# Two dots, and only base64url between them. An empty signature is `alg: none`.
-_JWS = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*")
-_BEARER = re.compile(r"bearer(?:[ \t]+(.*))?", re.IGNORECASE | re.DOTALL)
-_MAX_AGE = re.compile(r"(?:^|[\s,])max-age=\"?([0-9]{1,10})", re.IGNORECASE)
+_BEARER = re.compile(r"bearer[ \t]+(.*)", re.IGNORECASE | re.DOTALL)
+_MAX_AGE = re.compile(r"(?:^|[\s,])max-age=(\"?)([0-9]+)\1(?:$|[\s,])", re.IGNORECASE)
+_VISIBLE_ASCII = re.compile(r"[\x21-\x7e]+")
 _HEADER_TEXT = re.compile(r"[\t\x20-\x7e]*")
 _NOT_ALPHANUMERIC = re.compile(rb"[^A-Za-z0-9]")
 # Whitespace, control and zero-width characters, the byte order mark included.
@@ -81,13 +82,12 @@ _CALL = otel_context.create_key("agentrail-gateway-call")
 
 
 class GatewayVerificationError(Exception):
-    """A call carries a token that is not a valid assertion for this server.
+    """A call carries an assertion that is not valid for this server: refuse the call.
 
     ``reason`` names the first check it failed: ``malformed``, ``alg``, ``typ``,
     ``kid``, ``signature``, ``jwks`` (the gateway's keys could not be read, so
     nothing is known of the token), or the claim, such as ``iss``, ``aud`` or
-    ``exp``. ``header`` is the header the token came in. One refused from
-    ``authorization`` may be your application's own bearer token.
+    ``exp``. ``header`` is the header the assertion came in.
     """
 
     def __init__(self, reason: str, header: str = ASSERTION_HEADER) -> None:
@@ -146,6 +146,8 @@ class GatewayCall:
     tracestate: str | None
     baggage: str | None
     """The caller's own baggage, as sent, without any ``ar.*`` member."""
+    parent_from: Literal["http", "meta"] | None
+    """``meta`` when the message names a parent the HTTP headers do not, as each of a batch does."""
 
 
 @dataclass(frozen=True)
@@ -205,10 +207,10 @@ class GatewayVerifier:
         endpoint = http_endpoint(url)
         if endpoint is None or endpoint.scheme != "https":
             raise ConfigurationError("Use an absolute https jwks_url without credentials, query or fragment.")
-        if not 0 <= clock_skew_seconds < math.inf:
+        if isinstance(clock_skew_seconds, bool) or not 0 <= clock_skew_seconds < math.inf:
             raise ConfigurationError("Expected clock_skew_seconds to be zero or more.")
         for seconds in (cache_ttl_seconds, refresh_cooldown_seconds, timeout_seconds):
-            if not 0 < seconds < math.inf:
+            if isinstance(seconds, bool) or not 0 < seconds < math.inf:
                 raise ConfigurationError("Expected positive cache, cooldown and timeout seconds.")
         self._issuer = issuer
         self._audience = audience
@@ -226,11 +228,13 @@ class GatewayVerifier:
         self._refresh_at = self._retry_at = -math.inf
 
     def verify(self, headers: GatewayHeaders) -> VerifiedGatewayClaims | None:
-        """The claims of a signed-in call, or None when it carries no token.
+        """The claims of a signed-in call, or None when it carries no assertion.
 
         ``Authorization: Bearer`` is read only when the assertion header is
-        absent. Raises ``GatewayVerificationError`` for any token that is not a
-        valid assertion for this server.
+        absent, and only for a token whose type says it is an assertion: any
+        other is your application's own, for your own check. Raises
+        ``GatewayVerificationError`` for an assertion that is not valid for this
+        server, and for anything else in the assertion header.
         """
         _require_pyjwt()
         found = _token(headers)
@@ -247,28 +251,30 @@ class GatewayVerifier:
         """The payload of a token this gateway signed."""
         import jwt
 
-        if len(token) > _MAX_TOKEN_BYTES or not _JWS.fullmatch(token):
+        parts = token.split(".", 3) if len(token) <= _MAX_TOKEN_BYTES else []
+        segments = [raw for raw in map(_segment, parts) if raw is not None]
+        header = _json_object(segments[0]) if len(parts) == len(segments) == 3 else None
+        if header is None:
             raise GatewayVerificationError("malformed")
-        jws = jwt.PyJWS()
-        try:
-            header = jws.get_unverified_header(token)
-        except (jwt.InvalidTokenError, RecursionError) as error:
-            raise GatewayVerificationError("malformed") from error
         if header.get("alg") != _ALGORITHM:
             raise GatewayVerificationError("alg")
         if header.get("typ") != _JWS_TYPE:
             raise GatewayVerificationError("typ")
-        if "crit" in header:  # an extension this reader does not know, so must not ignore
+        # Extensions this reader does not know, so must not ignore.
+        if "crit" in header or header.get("b64") is False:
             raise GatewayVerificationError("malformed")
         kid = header.get("kid")
-        if not isinstance(kid, str) or not kid:
+        if not isinstance(kid, str) or not kid or not valid_text(kid, _MAX_TOKEN_BYTES):
             raise GatewayVerificationError("kid")
+        # Before the key is looked up, which may ask the gateway for its keys.
+        if len(segments[2]) != _SIGNATURE_BYTES:
+            raise GatewayVerificationError("signature")
         key = self._key(kid)
         try:
-            payload = jws.decode_complete(token, key, algorithms=[_ALGORITHM])["payload"]
+            jwt.PyJWS().decode_complete(token, key, algorithms=[_ALGORITHM])
         except jwt.InvalidTokenError as error:
             raise GatewayVerificationError("signature") from error
-        claims = _json_object(payload)
+        claims = _json_object(segments[1])
         if claims is None:
             raise GatewayVerificationError("malformed")
         return claims
@@ -283,11 +289,13 @@ class GatewayVerifier:
         for name, value in times.items():
             if type(value) is not int or (value <= now - self._skew if name == "exp" else value > now + self._skew):
                 raise GatewayVerificationError(name)
+        if claims["exp"] <= claims["iat"]:
+            raise GatewayVerificationError("exp")
 
         def text(name: str) -> str:
             value = claims.get(name)
             # A customer may have agreed to no scope; every other claim says something.
-            if not isinstance(value, str) or not well_formed(value) or not (value or name == "scope"):
+            if not isinstance(value, str) or not valid_text(value, _MAX_TOKEN_BYTES) or not (value or name == "scope"):
                 raise GatewayVerificationError(name)
             return value
 
@@ -345,7 +353,8 @@ class GatewayVerifier:
         if response.status != 200 or document is None:
             raise GatewayVerificationError("jwks")
         asked = _MAX_AGE.search(response.cache_control or "")
-        ttl = min(max(int(asked[1]), _MIN_MAX_AGE), _MAX_MAX_AGE) if asked else self._ttl
+        # Not int(), which refuses thousands of digits.
+        ttl = min(max(float(asked[2]), _MIN_MAX_AGE), _MAX_MAX_AGE) if asked else self._ttl
         return _KeySet(_usable_keys(document), time.monotonic() + ttl)
 
 
@@ -374,6 +383,10 @@ def read(
     )
     message = _Carrier.of(fields.get("traceparent"), fields.get("tracestate"), fields.get("baggage"))
     carrier = http if message.traceparent is None else message
+    parent_from = None
+    if carrier.traceparent is not None:
+        # The gateway writes a single message's parent in both: that is the request's.
+        parent_from = "http" if carrier.traceparent == http.traceparent else "meta"
     proven = verified_claims is not None and bool(verified_claims.agent_identity_id)
     if verified_claims is not None and proven:
         caller = GatewayCaller(
@@ -402,6 +415,7 @@ def read(
         traceparent=carrier.traceparent,
         tracestate=carrier.tracestate,
         baggage=_own_baggage(carrier, trusted),
+        parent_from=parent_from,
     )
 
 
@@ -410,18 +424,17 @@ def attached(call: GatewayCall) -> Generator[GatewayCall]:
     """Bind ``call`` to the OpenTelemetry context for the block, asyncio tasks started in it included.
 
     Its parent becomes the current span and its baggage the current baggage, so
-    an OpenTelemetry SDK's spans and clients continue it. A span of your own
-    that already continues the same trace, such as your framework's server
-    span, stays current. Any ``ar.*`` baggage already there is dropped.
+    an OpenTelemetry SDK's spans and clients continue it. The span your
+    framework's instrumentation started for the same HTTP request stays current,
+    unless ``call`` is a message with a parent of its own: it only shares that
+    span's trace. Any ``ar.*`` baggage already there is dropped.
     """
     context = otel_context.set_value(_CALL, call)
     for key in otel_baggage.get_all(context):
         if _name(key).startswith("ar."):
             context = otel_baggage.remove_baggage(key, context)
     context = W3CBaggagePropagator().extract(_baggage(call), context)
-    parent = parse_traceparent(call.traceparent)
-    active = trace.get_current_span(context).get_span_context()
-    if parent is not None and (active.is_remote or active.trace_id != parent.trace_id):
+    if call.parent_from == "meta" or _local_span(call) is None:
         context = TraceContextTextMapPropagator().extract(_stored_trace(call), context)
     token = otel_context.attach(context)
     try:
@@ -439,18 +452,20 @@ def current() -> GatewayCall | None:
 def outbound_headers(call: GatewayCall | None = None) -> dict[str, str]:
     """The headers that continue ``call``, by default the current one, on a request of yours.
 
-    The parent is the active OpenTelemetry span, else the call's own. The
-    gateway's ``ar.*`` baggage goes with a proven call only. The assertion and
-    ``Authorization`` never do. Send these to your own services, not to others'.
+    The parent is your active OpenTelemetry span when that is part of ``call``,
+    else the call's own. The gateway's ``ar.*`` baggage goes with a proven call
+    only. The assertion and ``Authorization`` never do. Send these to your own
+    services, not to others'.
     """
     call = current() if call is None else call
     headers = {} if call is None else _stored_trace(call)
-    active = trace.get_current_span().get_span_context()
-    if active.is_valid:
-        parent = format_traceparent(active.trace_id, active.span_id, active.trace_flags)
-        if parent != headers.get("traceparent"):
-            state = active.trace_state.to_header()
-            headers = {"traceparent": parent, **({"tracestate": state} if state else {})}
+    span = _local_span(call)
+    if span is not None:
+        state = span.trace_state.to_header()
+        headers = {
+            "traceparent": format_traceparent(span.trace_id, span.span_id, span.trace_flags),
+            **({"tracestate": state} if state else {}),
+        }
     return headers if call is None else {**headers, **_baggage(call)}
 
 
@@ -539,6 +554,23 @@ def _baggage(call: GatewayCall) -> dict[str, str]:
     return {"baggage": ",".join(members)} if members else {}
 
 
+def _local_span(call: GatewayCall | None) -> trace.SpanContext | None:
+    """The active span, when it is one of this process's own and part of ``call``.
+
+    A remote one is only a parent that some call came with. The spans of the HTTP
+    request and of a batch's other messages share a message's trace, so when it
+    has a parent of its own, only spans started while it is bound are part of it.
+    """
+    active = trace.get_current_span().get_span_context()
+    if not active.is_valid or active.is_remote:
+        return None
+    bound = current() is call
+    parent = None if call is None else parse_traceparent(call.traceparent)
+    if call is None or parent is None:
+        return active if bound else None
+    return active if active.trace_id == parent.trace_id and (bound or call.parent_from == "http") else None
+
+
 def _stored_trace(call: GatewayCall) -> dict[str, str]:
     if call.traceparent is None:
         return {}
@@ -566,23 +598,52 @@ def _token(headers: GatewayHeaders) -> tuple[str, str] | None:
     if assertions:
         return assertions[0] if len(assertions) == 1 else "", ASSERTION_HEADER
     credentials = _values(headers, "authorization")
-    bearers = [match[1] or "" for value in credentials if (match := _BEARER.fullmatch(value.strip()))]
-    if bearers:
-        return bearers[0] if len(credentials) == 1 else "", "authorization"
+    bearers = [match[1] for value in credentials if (match := _BEARER.fullmatch(value.strip()))]
+    assertions = [token for token in bearers if _says_it_is_an_assertion(token)]
+    if assertions:
+        return assertions[0] if len(credentials) == 1 else "", "authorization"
     return None
+
+
+def _says_it_is_an_assertion(token: str) -> bool:
+    """Whether a bearer token is the gateway's to check, by its type alone, in any case."""
+    head = token.partition(".")[0]
+    raw = _segment(head) if len(head) <= _MAX_TOKEN_BYTES else None
+    header = None if raw is None else _json_object(raw)
+    kind = None if header is None else header.get("typ")
+    return isinstance(kind, str) and kind.lower() == _JWS_TYPE
 
 
 def _is_origin(value: str) -> bool:
     """Whether ``value`` is an origin exactly as the gateway writes one, so that it can equal a claim."""
-    parts = http_endpoint(value)
-    if parts is None or parts.port == {"http": 80, "https": 443}[parts.scheme]:
-        return False
-    return value == f"{parts.scheme}://{parts.netloc.lower()}"
+    parts = http_endpoint(value) if _VISIBLE_ASCII.fullmatch(value) else None
+    return parts is not None and parts.port != 0 and origin_of(parts) == value
+
+
+def _segment(text: str) -> bytes | None:
+    """The bytes of a JWS segment, or None when it is not base64url as JWS writes it."""
+    try:
+        raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+    except ValueError:
+        return None
+    # The decoder skips what is not base64url and ignores unused bits, so only what reads back is.
+    return raw if base64.urlsafe_b64encode(raw).rstrip(b"=") == text.encode() else None
 
 
 def _json_object(raw: bytes) -> dict[str, Any] | None:
+    """The JSON object ``raw`` holds, or None when it holds none, or one that readers take differently."""
+
+    def fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        found = dict(pairs)
+        if len(found) != len(pairs):
+            raise ValueError("A JSON object names a key twice")
+        return found
+
+    def refuse(constant: str) -> object:
+        raise ValueError(f"{constant} is not JSON")
+
     try:
-        decoded: object = json.loads(raw)
+        decoded: object = json.loads(raw.decode(), object_pairs_hook=fields, parse_constant=refuse)
     except (ValueError, RecursionError):
         return None
     return cast(dict[str, Any], decoded) if isinstance(decoded, dict) else None
@@ -652,11 +713,18 @@ def _fetch(url: str, timeout: float) -> GatewayKeySetResponse:
             hooks={"response": _without_location},
         ) as response,
     ):
+        if response.status_code != 200:
+            return GatewayKeySetResponse(response.status_code, b"")
         body = bytearray()
         # read1 returns after one read, so a drip feed cannot outlast the deadline
-        # by resetting the per-read timeout. urllib3 1 has none.
+        # by resetting the per-read timeout. urllib3 1 has none. Either decodes a
+        # body that a proxy compressed all the same.
         read1 = getattr(response.raw, "read1", None)
-        chunks = iter(lambda: cast(bytes, read1(8192)), b"") if callable(read1) else response.iter_content(1)
+        chunks = (
+            iter(lambda: cast(bytes, read1(8192, decode_content=True)), b"")
+            if callable(read1)
+            else response.iter_content(1)
+        )
         for chunk in chunks:
             body += chunk
             if time.monotonic() >= deadline:

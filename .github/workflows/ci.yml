@@ -34,7 +34,7 @@ jobs:
     # The oldest OpenTelemetry, requests and PyJWT pyproject.toml allows, over
     # the locked rest, on the oldest Python: what an application already pinned
     # to them installs.
-    name: check (OpenTelemetry 1.39, requests 2.26, Python 3.10)
+    name: check (OpenTelemetry 1.39, requests 2.26, PyJWT 2.10.1, Python 3.10)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

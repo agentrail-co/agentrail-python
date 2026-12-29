@@ -268,7 +268,7 @@ def orders(request: Request):
         claims = verifier.verify(request.headers)
     except gateway.GatewayVerificationError as error:
         raise HTTPException(401) from error
-    if claims is None:  # no token: your own authentication decides
+    if claims is None:  # no assertion: your own authentication decides
         raise HTTPException(401)
     with gateway.attached(gateway.read(request.headers, verified_claims=claims)):
         requests.post("https://stock.internal/reserve", headers=gateway.outbound_headers())
@@ -280,9 +280,9 @@ def orders(request: Request):
   otherwise `call.caller` is for logs. `call.mismatch` says that a proven call
   also carried other `ar.*` values, which are dropped.
 - **Your own bearer tokens.** Without the gateway's own header, `verify` reads
-  `Authorization: Bearer`, and refuses a token of your application's there. If
-  this server takes both, pass such a call to your own check when
-  `error.header == "authorization"`.
+  `Authorization: Bearer`, but only a token whose type is the gateway's,
+  `gw+jwt`. For any other it returns `None`, and your own check decides. When
+  it raises, always refuse the call.
 - **Keys.** They come from your gateway's address, are held for up to five
   minutes, and are never looked up from a token. When they cannot be read,
   calls are refused with `error.reason == "jwks"`.
@@ -300,10 +300,10 @@ send `outbound_meta()` as the `_meta` of messages of your own:
 
 ```python
 @server.tool()
-def read_order(order_id: str, ctx: Context) -> str:
+async def read_order(order_id: str, ctx: Context) -> str:
     headers, params = ctx.headers or {}, ctx.request_context.params or {}
-    call = gateway.read(headers, params.get("_meta"), verifier.verify(headers))
-    with gateway.attached(call):
+    claims = await asyncio.to_thread(verifier.verify, headers)
+    with gateway.attached(gateway.read(headers, params.get("_meta"), claims)):
         ...
 ```
 

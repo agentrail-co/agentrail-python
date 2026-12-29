@@ -4,14 +4,16 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import ssl
+import string
 import subprocess
 import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -21,12 +23,14 @@ from typing import Any
 import jwt
 import pytest
 import trustme
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from jwt.algorithms import ECAlgorithm
+from jwt.utils import base64url_encode
 from opentelemetry import baggage as otel_baggage
 from opentelemetry import context as otel_context
 from opentelemetry import trace
-from opentelemetry.propagate import inject
+from opentelemetry.propagate import extract, inject
 from opentelemetry.sdk.trace import TracerProvider
 from starlette.datastructures import Headers
 from werkzeug.datastructures import EnvironHeaders
@@ -54,6 +58,8 @@ UNKNOWN_KID = next(case["token"] for case in CALL["invalidTokens"] if case["name
 CLAIMS: dict[str, Any] = jwt.decode(TOKEN, options={"verify_signature": False})
 PARENT = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 OTHER_PARENT = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+# Another step of PARENT's trace, as a batch's messages each have.
+SIBLING_PARENT = f"{PARENT[:36]}b7ad6b7169203331-01"
 # A key of these tests' own, for tokens the contract has no vector for.
 KEY = ec.generate_private_key(ec.SECP256R1())
 JWK = {**json.loads(ECAlgorithm.to_jwk(KEY.public_key())), "kid": "test"}
@@ -69,6 +75,20 @@ def verifier(**options: Any) -> GatewayVerifier:
 def signed(claims: dict[str, Any] | None = None, key: Any = KEY, **header: Any) -> str:
     fields = {"typ": "gw+jwt", "kid": "test", **header}
     return jwt.api_jws.encode(json.dumps(CLAIMS if claims is None else claims).encode(), key, "ES256", fields)
+
+
+def segment(raw: bytes) -> str:
+    return base64url_encode(raw).decode()
+
+
+def sealed(head: str, payload: str) -> str:
+    """The token of two segments exactly as written, signed by KEY."""
+    signature = ECAlgorithm(ECAlgorithm.SHA256).sign(f"{head}.{payload}".encode(), KEY)
+    return f"{head}.{payload}.{segment(signature)}"
+
+
+HEAD = b'{"alg":"ES256","typ":"gw+jwt","kid":"test"}'
+PAYLOAD = json.dumps(CLAIMS).encode()
 
 
 def refused(check: GatewayVerifier, headers: Any) -> GatewayVerificationError:
@@ -104,6 +124,8 @@ def received(case: dict[str, Any]) -> GatewayCall:
 def test_wire_names() -> None:
     assert WIRE["assertionHeader"] == gateway.ASSERTION_HEADER
     assert WIRE["jwksPath"] == gateway.JWKS_PATH
+    assert WIRE["jwsType"] == gateway._JWS_TYPE
+    assert WIRE["algorithm"] == gateway._ALGORITHM
     assert list(gateway.BAGGAGE_KEYS) == WIRE["baggageKeys"]
 
 
@@ -116,8 +138,8 @@ def test_valid_token(headers: dict[str, str]) -> None:
     assert camel(asdict(claims)) == CALL["validToken"]["expectedClaims"]
 
 
-# Fails if someone drops the check each of these tokens fails, or refuses a
-# gateway too old to sign agent_identity_id.
+# Fails if someone drops the check each of these tokens fails, refuses a gateway
+# too old to sign agent_identity_id, or takes another type of bearer for its own.
 @pytest.mark.parametrize("vector", CALL["invalidTokens"], ids=lambda vector: vector["name"])
 def test_invalid_tokens(vector: dict[str, str]) -> None:
     headers = {WIRE["assertionHeader"]: vector["token"]}
@@ -129,7 +151,12 @@ def test_invalid_tokens(vector: dict[str, str]) -> None:
     assert refused(verifier(), headers).reason == vector["fault"]
     # It is refused beside a good bearer too, and as the bearer itself.
     assert refused(verifier(), {**headers, "authorization": f"Bearer {TOKEN}"}).header == WIRE["assertionHeader"]
-    assert refused(verifier(), {"authorization": f"Bearer {vector['token']}"}).header == "authorization"
+    bearer = {"authorization": f"Bearer {vector['token']}"}
+    if vector["fault"] == "typ":  # then it is no assertion, but the application's own
+        assert verifier().verify(bearer) is None
+    else:
+        error = refused(verifier(), bearer)
+        assert (error.reason, error.header) == (vector["fault"], "authorization")
 
 
 # Fails if someone takes baggage for proof, mixes one carrier's parent with the
@@ -180,10 +207,50 @@ def test_which_token_is_read() -> None:
     bearer = {"authorization": f"Bearer {TOKEN}"}
     assert refused(check, {assertion: "", **bearer}).header == assertion
     assert refused(check, {assertion: [TOKEN, TOKEN]}).reason == "malformed"
-    assert refused(check, {"authorization": [f"Bearer {TOKEN}", "Basic dXNlcjpwYXNz"]}).reason == "malformed"
-    own = refused(check, CASES["baggage_without_an_assertion"]["headers"])
-    assert (own.reason, own.header) == ("malformed", "authorization")
-    assert "example-app-token" not in str(own)
+    for other in ("Basic dXNlcjpwYXNz", "Bearer example-app-token"):
+        assert refused(check, {"authorization": [other, f"Bearer {TOKEN}"]}).reason == "malformed"
+
+
+# Fails if someone refuses, or tries to verify, the bearer tokens of the
+# application's own customers, or lets one pass in the gateway's own header.
+@pytest.mark.parametrize(
+    "token",
+    [
+        CASES["baggage_without_an_assertion"]["headers"]["authorization"].removeprefix("Bearer "),
+        "",
+        "a.b.c",
+        signed(typ="at+jwt"),
+        signed(typ="JWT"),
+        signed(typ=None),
+        sealed(segment(b'{"alg":"ES256","typ":["gw+jwt"],"kid":"test"}'), segment(PAYLOAD)),
+        sealed(segment(b'{"typ":"JWT","alg":"ES256","typ":"gw+jwt","kid":"test"}'), segment(PAYLOAD)),
+        sealed(segment(HEAD + b" " * 16_384), segment(PAYLOAD)),
+    ],
+    ids=["opaque", "empty", "dots", "at+jwt", "JWT", "no-typ", "typ-list", "typ-twice", "long-header"],
+)
+def test_the_applications_own_bearer_is_left_to_it(token: str) -> None:
+    keys = Keys(PUBLISHED)
+    check = verifier(fetch=keys)
+    assert check.verify({"authorization": f"Bearer {token}"}) is None
+    assert check.verify([(b"authorization", f"Bearer {token}".encode()), (b"authorization", b"Bearer other")]) is None
+    assert keys.urls == []
+    error = refused(check, {WIRE["assertionHeader"]: token})
+    assert error.header == WIRE["assertionHeader"]
+    assert not token or token not in str(error)
+
+
+# Fails if someone takes a bearer that says it is an assertion, in capitals or
+# damaged, for the application's own: it would be let past as merely unsigned.
+def test_a_bearer_that_says_it_is_an_assertion_is_checked() -> None:
+    check = verifier(jwks={"keys": [JWK]})
+    for token, fault in (
+        (signed(typ="GW+JWT"), "typ"),
+        (signed()[:-2], "signature"),
+        (signed().rpartition(".")[0], "malformed"),
+        (signed({**CLAIMS, "padding": "x" * 16_384}), "malformed"),
+    ):
+        error = refused(check, {"authorization": f"Bearer {token}"})
+        assert (error.reason, error.header) == (fault, "authorization")
 
 
 # Fails if someone accepts a claim that is missing, of another type, empty or
@@ -205,10 +272,12 @@ def test_which_token_is_read() -> None:
         ({"agent_identity_id": ""}, "agent_identity_id"),
         ({"agent_identity_id": None}, "agent_identity_id"),
         ({"sub": "\ud800"}, "sub"),
+        ({"scope": "orders:read\x00"}, "scope"),
+        ({"iat": NOW + 5, "exp": NOW + 5}, "exp"),
         *(
             ({name: value}, name)
             for name in ("sub", "user_id", "agent_id", "grant_id", "session_hash", "jti", "agent_grade")
-            for value in ("", 7)
+            for value in ("", 7, "a\x00b")
         ),
         ({"verification_method": ""}, "verification_method"),
     ],
@@ -226,10 +295,12 @@ def test_claims_are_required(name: str) -> None:
 
 # Fails if someone drops the clock skew, or refuses a customer who agreed to no scope.
 def test_accepted_claims() -> None:
-    edge = {**CLAIMS, "exp": NOW - 29, "iat": NOW + 30, "nbf": NOW + 30, "scope": ""}
-    claims = verifier(jwks={"keys": [JWK]}).verify({WIRE["assertionHeader"]: signed(edge)})
-    assert claims is not None and claims.scopes == ()
-    assert reason(signed(edge), clock_skew_seconds=0) == "exp"
+    expired, early = {"exp": NOW - 29}, {"iat": NOW + 30, "nbf": NOW + 30}
+    for change, fault in ((expired, "exp"), (early, "iat")):
+        token = signed({**CLAIMS, **change, "scope": ""})
+        claims = verifier(jwks={"keys": [JWK]}).verify({WIRE["assertionHeader"]: token})
+        assert claims is not None and claims.scopes == ()
+        assert reason(token, clock_skew_seconds=0) == fault
 
 
 # Fails if someone parses a token that is not one compact JWS of a gateway's
@@ -248,10 +319,89 @@ def test_token_shape() -> None:
         signed(crit=["exp"], exp=0),
         jwt.api_jws.encode(b"[]", KEY, "ES256", {"typ": "gw+jwt", "kid": "test"}),
         jwt.api_jws.encode(b"[" * 9_000, KEY, "ES256", {"typ": "gw+jwt", "kid": "test"}),
+        sealed(segment(HEAD[:-1] + b',"b64":false}'), payload),
     ):
         assert reason(token) == "malformed"
     assert reason(signed(kid="")) == "kid"
     assert reason(signed(key=ec.generate_private_key(ec.SECP256R1()))) == "signature"
+
+
+# Fails if someone takes any string for a key ID: one with a NUL is cut short
+# by whatever writes it down.
+def test_a_key_id_is_text() -> None:
+    kid = "a\x00b"
+    headers = {WIRE["assertionHeader"]: signed(kid=kid)}
+    assert refused(verifier(jwks={"keys": [{**JWK, "kid": kid}]}), headers).reason == "kid"
+
+
+# Fails if someone reads a token's JSON leniently: of a key written twice, one
+# reader takes the first and the next the last, and NaN is before no time.
+@pytest.mark.parametrize(
+    ("head", "payload"),
+    [
+        (HEAD.replace(b"{", b'{"kid":"other",'), PAYLOAD),
+        (HEAD.replace(b"{", b'{"typ":"gw+jwt",'), PAYLOAD),
+        (HEAD.replace(b"{", b'{"x":[{"a":1,"a":1}],'), PAYLOAD),
+        (HEAD.replace(b"{", b'{"x":NaN,'), PAYLOAD),
+        (HEAD.decode().encode("utf-16"), PAYLOAD),
+        (HEAD, PAYLOAD.replace(b"{", b'{"sub":"forged",')),
+        (HEAD, PAYLOAD.replace(b"{", b'{"x":{"y":{"a":1,"a":2}},')),
+        (HEAD, PAYLOAD.replace(b"{", b'{"x":NaN,')),
+        (HEAD, PAYLOAD.replace(b"{", b'{"x":Infinity,')),
+        (HEAD, PAYLOAD.replace(b"{", b'{"x":[-Infinity],')),
+    ],
+    ids=[
+        "header-kid-twice",
+        "header-typ-twice",
+        "header-nested-twice",
+        "header-nan",
+        "header-utf-16",
+        "payload-sub-twice",
+        "payload-nested-twice",
+        "payload-nan",
+        "payload-infinity",
+        "payload-minus-infinity",
+    ],
+)
+def test_json_is_read_one_way_only(head: bytes, payload: bytes) -> None:
+    assert reason(sealed(segment(head), segment(payload))) == "malformed"
+
+
+BASE64URL = string.ascii_uppercase + string.ascii_lowercase + string.digits + "-_"
+
+
+def respelled(text: str) -> str:
+    """Another spelling of the same bytes: the last character's unused bits set."""
+    return text[:-1] + BASE64URL[BASE64URL.index(text[-1]) + 1]
+
+
+# Fails if someone decodes base64url leniently: one assertion would have many
+# spellings, each a new one to whatever remembers the tokens it has seen.
+@pytest.mark.parametrize("part", [None, 0, 1, 2], ids=["none", "header", "payload", "signature"])
+def test_one_spelling_of_a_token(part: int | None) -> None:
+    # A segment of whole three-byte groups has no unused bits.
+    head, payload = (segment(raw + b" " * (len(raw) % 3 == 0)) for raw in (HEAD, PAYLOAD))
+    token = {
+        0: lambda: sealed(respelled(head), payload),
+        1: lambda: sealed(head, respelled(payload)),
+        2: lambda: respelled(sealed(head, payload)),
+        None: lambda: sealed(head, payload),
+    }[part]()
+    if part is None:
+        assert verifier(jwks={"keys": [JWK]}).verify({WIRE["assertionHeader"]: token})
+    else:
+        assert reason(token) == "malformed"
+
+
+# Fails if someone looks a key up for a token that no key could have signed:
+# strangers would drive requests to the gateway with noise.
+@pytest.mark.parametrize("size", [0, 63, 65, "der"])
+def test_a_signature_of_the_wrong_shape_reads_no_keys(size: int | str) -> None:
+    text = f"{segment(HEAD)}.{segment(PAYLOAD)}"
+    signature = KEY.sign(text.encode(), ec.ECDSA(hashes.SHA256())) if isinstance(size, str) else bytes(size)
+    keys = Keys(PUBLISHED)
+    error = refused(verifier(fetch=keys), {WIRE["assertionHeader"]: f"{text}.{segment(signature)}"})
+    assert (error.reason, keys.urls) == ("signature", [])
 
 
 # Fails if someone checks a signature with a key published for something else,
@@ -277,6 +427,12 @@ def test_unusable_keys_are_left_out(change: dict[str, Any]) -> None:
         {"issuer": "acme.agents.example.test"},
         {"audience": "https://api.example.com/mcp"},
         {"audience": "https://api.example.com:443"},
+        {"audience": "https://api.example.com:0"},
+        {"audience": "https://api.example.com:"},
+        {"audience": "https://api.example.com:08443"},
+        {"audience": "https://api.exa mple.com"},
+        {"audience": "https://api.example.com\x7f"},
+        {"audience": "https://b\u00fccher.example"},
         {"audience": "ftp://api.example.com"},
         {"jwks_url": "http://keys.example.com/jwks.json"},
         {"jwks_url": "https://user:pass@keys.example.com/jwks.json"},
@@ -285,26 +441,32 @@ def test_unusable_keys_are_left_out(change: dict[str, Any]) -> None:
         {"cache_ttl_seconds": 0},
         {"refresh_cooldown_seconds": 0},
         {"timeout_seconds": float("nan")},
+        {"clock_skew_seconds": True},
+        {"cache_ttl_seconds": True},
+        {"refresh_cooldown_seconds": True},
+        {"timeout_seconds": True},
     ],
-    ids=str,
+    ids=ascii,
 )
 def test_configuration(options: dict[str, Any]) -> None:
     with pytest.raises(ConfigurationError):
         verifier(**options)
-    verifier(audience="http://orders.internal:8080")
+    for audience in ("http://orders.internal:8080", "http://[::1]:8080"):
+        verifier(audience=audience)
 
 
 class Keys:
     """A stand-in key set endpoint, and the clock its cache is held by."""
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, *keys: dict[str, Any]) -> None:
+    def __init__(self, *keys: dict[str, Any], monkeypatch: pytest.MonkeyPatch | None = None) -> None:
         self.at = 1_000.0
         self.urls: list[str] = []
         self.keys = keys
         self.status = 200
         self.cache_control: str | None = None
         self.error: Exception | None = None
-        monkeypatch.setattr(gateway, "time", SimpleNamespace(monotonic=lambda: self.at, time=time.time))
+        if monkeypatch is not None:
+            monkeypatch.setattr(gateway, "time", SimpleNamespace(monotonic=lambda: self.at, time=time.time))
 
     def __call__(self, url: str, timeout: float) -> GatewayKeySetResponse:
         self.urls.append(url)
@@ -328,10 +490,15 @@ PUBLISHED = CALL["jwks"]["keys"][0]
         ("max-age=0", 10),
         ("Max-Age=86400", 300),
         ("s-maxage=200", 60),
+        ('max-age="120", public', 120),
+        pytest.param("max-age=" + "9" * 5_000, 300, id="thousands of digits"),
+        ("max-age=120x", 60),
+        ("max-age=120.5", 60),
+        ('max-age="120', 60),
     ],
 )
 def test_keys_are_held(monkeypatch: pytest.MonkeyPatch, cache_control: str | None, held: int) -> None:
-    keys = Keys(monkeypatch, PUBLISHED)
+    keys = Keys(PUBLISHED, monkeypatch=monkeypatch)
     keys.cache_control = cache_control
     check = verifier(fetch=keys)
     assert check.verify(VALID)
@@ -346,7 +513,7 @@ def test_keys_are_held(monkeypatch: pytest.MonkeyPatch, cache_control: str | Non
 # Fails if someone lets a stranger's key IDs drive requests to the gateway, or
 # makes a new signing key wait for the cache to expire.
 def test_unknown_kid_refreshes_once_per_cooldown(monkeypatch: pytest.MonkeyPatch) -> None:
-    keys = Keys(monkeypatch, PUBLISHED)
+    keys = Keys(PUBLISHED, monkeypatch=monkeypatch)
     check = verifier(fetch=keys)
     assert check.verify(VALID)
     for _ in range(5):
@@ -363,7 +530,7 @@ def test_unknown_kid_refreshes_once_per_cooldown(monkeypatch: pytest.MonkeyPatch
 
 # Fails if someone lets a failed refresh drop good keys or escape the cooldown.
 def test_failed_refresh_keeps_the_keys(monkeypatch: pytest.MonkeyPatch) -> None:
-    keys = Keys(monkeypatch, PUBLISHED)
+    keys = Keys(PUBLISHED, monkeypatch=monkeypatch)
     check = verifier(fetch=keys)
     assert check.verify(VALID)
     keys.error = OSError("unreachable")
@@ -377,7 +544,7 @@ def test_failed_refresh_keeps_the_keys(monkeypatch: pytest.MonkeyPatch) -> None:
 # Fails if someone verifies with keys that have expired, or has every waiting
 # call try a gateway that just failed.
 def test_no_keys_refuse_every_call(monkeypatch: pytest.MonkeyPatch) -> None:
-    keys = Keys(monkeypatch, PUBLISHED)
+    keys = Keys(PUBLISHED, monkeypatch=monkeypatch)
     check = verifier(fetch=keys)
     keys.status = 503
     for _ in range(3):
@@ -449,8 +616,9 @@ def gateway_server(answer: Callable[[BaseHTTPRequestHandler], None], ca: trustme
         server.server_close()
 
 
-# Fails if someone follows a redirect to other keys, reads without end, sends
-# this machine's credentials or trace, or skips the certificate.
+# Fails if someone follows a redirect to other keys, reads without end or an
+# error's body, takes a compressed set for a broken one, sends this machine's
+# credentials, or skips the certificate.
 def test_fetch_over_https(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     ca, seen, finished = trustme.CA(), list[Any](), list[str]()
     keys = json.dumps(CALL["jwks"]).encode()
@@ -458,15 +626,17 @@ def test_fetch_over_https(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
     def answer(request: BaseHTTPRequestHandler) -> None:
         seen.append((request.path, request.headers))
         path = request.path
-        request.send_response(302 if path == "/moved" else 200)
+        request.send_response({"/moved": 302, "/down": 503}.get(path, 200))
         if path == "/moved":
             request.send_header("location", "/keys")
+        if path == "/gzip":  # as a proxy may, though the request asks for none
+            request.send_header("content-encoding", "gzip")
         request.send_header("cache-control", "max-age=60")
         request.end_headers()
         try:
-            if path == "/keys":
-                request.wfile.write(keys)
-            for _ in range(200 if path == "/drip" else 0):
+            if path in ("/keys", "/gzip"):
+                request.wfile.write(keys if path == "/keys" else gzip.compress(keys))
+            for _ in range(200 if path in ("/drip", "/down") else 0):
                 request.wfile.write(b" ")
                 time.sleep(0.02)
             for _ in range(500 if path in ("/large", "/moved") else 0):
@@ -493,6 +663,8 @@ def test_fetch_over_https(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
         monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(tmp_path / "ca.pem"))
         assert check("/keys").verify(VALID)
         assert "authorization" not in seen[-1][1]
+        assert check("/gzip").verify(VALID)
+        assert refused(check("/down", timeout_seconds=0.3), VALID).__cause__ is None
         assert refused(check("/moved"), VALID).reason == "jwks"
         assert seen[-1][0] == "/moved"
         assert refused(check("/large"), VALID).reason == "jwks"
@@ -500,7 +672,7 @@ def test_fetch_over_https(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
         error = refused(check("/drip", timeout_seconds=0.3), VALID)
         assert isinstance(error.__cause__, TimeoutError)
         assert time.monotonic() - started < 2
-    assert finished == ["/keys"]
+    assert finished == ["/keys", "/gzip"]
 
 
 # Fails if someone lets a missing extra pass for a bad token, or says nothing of how to install it.
@@ -670,6 +842,69 @@ def test_the_applications_server_span_stays_current() -> None:
         assert outbound_headers()["traceparent"] == PARENT
     with attached(call), attached(received(CASES["meta_parent_wins_over_http"])):
         assert outbound_headers() == CASES["meta_parent_wins_over_http"]["outboundHeaders"]
+
+
+def server_span(headers: dict[str, str]) -> Any:
+    """The span an application's own instrumentation starts for an HTTP request."""
+    return TracerProvider().get_tracer("test").start_as_current_span("POST /mcp", context=extract(headers))
+
+
+# Fails if someone treats a message as part of the HTTP request's span because
+# they share a trace: each message of a batch would lose its own parent, and
+# take the request's tracestate.
+def test_a_message_keeps_its_own_parent_within_the_requests_trace() -> None:
+    http = {"traceparent": PARENT, "tracestate": "v=1", "baggage": "tenant=http"}
+    message = {"traceparent": SIBLING_PARENT, "baggage": "tenant=msg"}
+    call = read(http, message)
+    with server_span(http) as server:
+        assert outbound_headers(read(http))["traceparent"] == traceparent(server)
+        with attached(call):
+            assert outbound_headers() == outbound_meta() == message
+            carrier: dict[str, str] = {}
+            inject(carrier)  # as an instrumented HTTP client does
+            assert carrier == message
+            with TracerProvider().get_tracer("test").start_as_current_span("tool") as span:
+                assert span.parent.span_id == int(SIBLING_PARENT[36:52], 16)  # type: ignore[attr-defined]
+                assert outbound_headers() == outbound_headers(call) == {**message, "traceparent": traceparent(span)}
+
+
+# Fails if someone gives a message that has yet to be bound the request's span.
+def test_an_unbound_message_goes_on_under_its_own_parent() -> None:
+    http = {"traceparent": PARENT, "tracestate": "v=1"}
+    message = {"traceparent": SIBLING_PARENT}
+    with server_span(http):
+        assert outbound_headers(read(http, message)) == message
+
+
+# Fails if someone hides the server span from a message that names the parent
+# the HTTP headers do, as the gateway writes a single one.
+def test_a_message_of_the_requests_own_parent_keeps_the_server_span() -> None:
+    case = CASES["proven_mcp"]
+    with server_span(case["headers"]) as server, attached(received(case)):
+        assert trace.get_current_span() is server
+        assert outbound_headers()["traceparent"] == traceparent(server)
+
+
+# Fails if someone sends a call on under whatever trace is active: that of
+# another call, of a span started in it, or of a job of the application's.
+@pytest.mark.parametrize(
+    "call", [read({"traceparent": OTHER_PARENT, "tracestate": "v=2"}), read({})], ids=["2", "none"]
+)
+@pytest.mark.parametrize("around", ["call", "span", "job"])
+def test_a_call_given_by_hand_keeps_its_own_trace(call: GatewayCall, around: str) -> None:
+    first = nullcontext() if around == "job" else attached(read({"traceparent": PARENT, "tracestate": "v=1"}))
+    tracer = TracerProvider().get_tracer("test")
+    span = nullcontext() if around == "call" else tracer.start_as_current_span("work")
+    own = {"traceparent": OTHER_PARENT, "tracestate": "v=2"} if call.traceparent else {}
+    with first, span:
+        assert outbound_headers(call) == outbound_meta(call) == own
+
+
+# Fails if someone drops the application's own trace from a bound call that came without one.
+def test_a_bound_call_without_a_parent_joins_the_active_span() -> None:
+    call = read({"baggage": "tenant=blue"})
+    with attached(call), TracerProvider().get_tracer("test").start_as_current_span("job") as span:
+        assert outbound_headers() == {"traceparent": traceparent(span), "baggage": "tenant=blue"}
 
 
 # Fails if someone binds a call over the ar.* baggage an OpenTelemetry
